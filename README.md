@@ -9,6 +9,7 @@ My customizations for the [Herdr](https://herdr.dev) desktop app, tracked in pla
 ## Features
 
 - [Side panel](#side-panel): Files, Changes, Issues, PRs and Git views from tab-bar buttons.
+- [Detached panels](#detached-panels): any side panel in its own window, to put on another monitor.
 - [Files](#files): the tree and a file preview together.
 - [Changes](#changes): uncommitted or branch changes as a folder tree, side-by-side or unified diffs with syntax
   colours, 20 more unchanged lines per click, a commit box and an open-in-a-pane button.
@@ -38,6 +39,21 @@ The side panel is sized by share (default 5/12, no fixed pixel maximum), with `m
 Herdr's tab bar plus Issues, PRs and Git buttons for the side panel. The Files and Changes blocks' prop
 `code_font_size` (13, the panels' list size) sizes the diff and file preview text, in the terminal's font, at the
 default panel text size; without it they use the terminal's size.
+
+### Detached panels
+
+The tab bar's detach button (beside A−/A+ while the side panel shows) moves the shown panel into its own OS window, to
+move and resize like any window, on another monitor too. Herdr can't open a second window itself, so it is a second
+`herdr-app` on its own home, `companion/<panel>` here, started by `mods/my-tabs/companion.sh`:
+
+- It links this home's settings, keys, programs, themes and `my-*` mods, and shows the panel's blocks from
+  `layouts/my-main.json` under `my-panel-window`'s title bar (A−/A+ for its text, Dock).
+- It follows the main window's focused space, tab and pane, which `my-tabs` writes to `companion/focus/focus.json`.
+- The panel's tab-bar button closes and reopens its window; Dock puts the panel back in the side panel.
+- A window open when the main one quits closes with it and opens again on the next start; one closed by itself stays
+  closed. `panel.windows` in shared state keeps which panels are detached and open.
+- Its own state (list sides, part sizes, picks) is its own: the main window's panel and the detached one don't share
+  them, except the panel's text size, copied when its home is first made.
 
 ### Files
 
@@ -108,7 +124,8 @@ nothing), with its own view and text size settings.
 
 ### Find
 
-`ctrl-shift-s` opens the side panel's find row (its shown panel, else Files):
+`ctrl-shift-s` opens the side panel's find row (its shown panel, else Files; with the side panel closed, an open
+[detached panel](#detached-panels)'s):
 
 - Files finds a path in the whole repo (tracked and untracked, not ignored; outside a repo, the loaded folders).
 - Changes and Git filter changed files.
@@ -153,6 +170,7 @@ Enter opens the first match, Escape closes the row and returns to the terminal.
 | Key            | Where                  | Does                                            | Set in      |
 |----------------|------------------------|-------------------------------------------------|-------------|
 | `ctrl-shift-s` | side panel (`my-main`) | the find row; see [Find](#find)                 | `keys.json` |
+| `ctrl-shift-s` | a detached panel       | its find row                                    | `keys.json` |
 | `ctrl-v`       | terminal               | pastes text and copied files (`terminal.paste`) | `keys.json` |
 | `ctrl-shift-f` | terminal               | Herdr's terminal search, its default            | `keys.json` |
 | `ctrl-c`       | a diff                 | copies the selected lines' text                 | my-changes  |

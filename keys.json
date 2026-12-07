@@ -70,5 +70,8 @@
   },
   "layout:my-main": {
     "ctrl-shift-s": "my-tabs.find"
+  },
+  "layout:my-panel": {
+    "ctrl-shift-s": "my-panel-window.find"
   }
 }
