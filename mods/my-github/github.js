@@ -32,33 +32,58 @@ export function ghDefault(remotes) {
   return NAME.test(repo) ? { host: r.host, repo } : null;
 }
 
-// Only the `upstream` and `origin` remotes count; other remotes are forks the panels never show.
-// Precedence: saved choice > gh default > upstream > origin. -> { repo, choices } or { error }. `choices` are the
-// github.com repos to switch between, upstream first.
+// Only the `upstream` and `origin` remotes count on their own; other remotes are forks the panels never show unless
+// added. GitHub names are case-insensitive.
 const UNSUPPORTED = "Only github.com is supported in v1";
 const counted = (remotes) => ["upstream", "origin"].map((name) => remotes.find((r) => r.remote === name)).filter(Boolean);
+export const sameRepo = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+const unique = (repos) => repos.filter((r, i) => repos.findIndex((o) => sameRepo(o, r)) === i);
 
-export function pickRepo({ saved, remotes }) {
-  const named = counted(remotes);
-  if (!named.length) return { error: "No origin or upstream remote" };
-  const choices = [...new Set(named.filter((r) => r.host === "github.com").map((r) => r.repo))];
-  if (!choices.length) return { error: UNSUPPORTED };
+// -> { repo, choices } or { error }. `choices`: the clone's upstream and origin github.com repos (upstream first), then
+// the space's `added` ones. Precedence: the space's `selected` > gh default > upstream > origin > first added.
+export function pickRepo({ selected = null, remotes = [], added = [] }) {
+  const named = counted(remotes), choices = unique([...named.filter((r) => r.host === "github.com").map((r) => r.repo), ...added]);
+  if (!choices.length) return { error: named.length ? UNSUPPORTED : "No origin or upstream remote" };
   const def = ghDefault(remotes);
-  const repo = [saved, def?.host === "github.com" && def.repo].find((c) => choices.includes(c)) ?? choices[0];
-  return { repo, choices };
+  const want = [selected, def?.host === "github.com" && def.repo].find((c) => choices.some((o) => sameRepo(o, c)));
+  return { repo: choices.find((o) => sameRepo(o, want)) ?? choices[0], choices };
 }
 
-// The `upstream` or `origin` remote (upstream first) on github.com that is `repo`, or null.
-export const remoteFor = (remotes, repo) => counted(remotes).find((r) => r.host === "github.com" && r.repo === repo) ?? null;
+// The github.com remote that is `repo` (upstream, then origin, then any other), or null.
+export function remoteFor(remotes, repo) {
+  const ordered = [...counted(remotes), ...remotes];
+  return ordered.find((r) => r.host === "github.com" && sameRepo(r.repo, repo)) ?? null;
+}
+
+// What a person typed to add a repo -> "owner/repo", or null. A plain name stays as typed; a github.com URL (scheme
+// and www optional, no user info) gives its first two path parts, without a trailing `.git`.
+export function parseRepoInput(text) {
+  const s = text.trim(), url = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/?#]+)\/([^/?#]+?)(?:\.git)?\/?(?:[/?#].*)?$/i.exec(s);
+  const repo = NAME.test(s) ? s : url ? `${url[1]}/${url[2]}` : null;
+  return repo && NAME.test(repo) && repo.split("/").every((part) => part !== "." && part !== "..") ? repo : null;
+}
+
+// A space's added repos and pick, kept in shared `my-github.spaces` by space id.
+export const spaceRecord = (map, space) => ({ added: [], selected: null, ...(map?.[space] ?? {}) });
+const withRecord = (map, space, change) => ({ ...(map ?? {}), [space]: { ...spaceRecord(map, space), ...change } });
+export const withSelected = (map, space, repo) => withRecord(map, space, { selected: repo });
+// Adding a repo already there picks it under its stored name.
+export function withAdded(map, space, repo) {
+  const { added } = spaceRecord(map, space), known = added.find((r) => sameRepo(r, repo));
+  return withRecord(map, space, { added: known ? added : [...added, repo], selected: known ?? repo });
+}
+// The pick stays: pickRepo passes over it while it isn't a choice.
+export const withRemoved = (map, space, repo) => withRecord(map, space, { added: spaceRecord(map, space).added.filter((r) => !sameRepo(r, repo)) });
 
 // The pull request the PRs panel's changes block shows (shared `pr.selection`), from a detail view read in `where`.
 // `prev` comes back when nothing changed; it keeps its gen when only the labels changed; anything else, or a refresh,
 // takes `gen`.
 // `sha` is the head, named as my-git's `git.selection` names its commit.
 const LABELS = ["title", "baseRef"];
+// No clone remote is `repo` (an added repo): `root` is null, so nothing is diffed or fetched in an unrelated clone.
 export function prSelection(prev, view, where, { gen, refresh = false }) {
-  const pick = { on: where.on ?? null, root: where.root, repo: where.repo, fetchUrl: where.remote?.url ?? null, number: view.number,
-    sha: view.headRefOid, base: view.baseRefOid };
+  const pick = { space: where.space ?? null, on: where.on ?? null, root: where.remote ? where.root : null, repo: where.repo,
+    fetchUrl: where.remote?.url ?? null, number: view.number, sha: view.headRefOid, base: view.baseRefOid };
   const same = Boolean(prev) && !refresh && Object.keys(pick).every((k) => prev[k] === pick[k]);
   const next = { gen: same ? prev.gen : gen, ...pick, title: view.title, baseRef: view.baseRefName };
   return same && LABELS.every((k) => prev[k] === next[k]) ? prev : next;

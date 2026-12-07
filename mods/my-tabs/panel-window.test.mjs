@@ -40,9 +40,10 @@ test("companionLayout keeps the side panel's ids around the panel's subtree", ()
 });
 
 test("companionShared starts on the panel layout, past the welcome, with the panel's text size", () => {
-  const main = { "workspace.panels": ["files"], "panel.text_size.git": 15, "panel.text_size.files": 11 };
+  const spaces = { s1: { added: ["a/b"], selected: "a/b" } };
+  const main = { "workspace.panels": ["files"], "panel.text_size.git": 15, "panel.text_size.files": 11, "my-github.spaces": spaces };
   assert.deepEqual(companionShared((k) => main[k], "git"),
-    { layout: "my-panel", "frame.welcomed": "finished", "workspace.panels": ["files"], "panel.text_size.git": 15 });
+    { layout: "my-panel", "frame.welcomed": "finished", "workspace.panels": ["files"], "my-github.spaces": spaces, "panel.text_size.git": 15 });
 });
 
 test("focusFile", () => assert.equal(focusFile("/m"), "/m/companion/focus/focus.json"));

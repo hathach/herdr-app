@@ -2,11 +2,13 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
 import { spaces, panes, focused, exec, layout, theme, props, shared, setShared, run } from "herdr";
-import { parseRemotes, pickRepo, ghFailure, classifyRejection, parseChecks, BUCKETS, ago, since, writeOutcome, matchingIds, commentLanded, exactNumber, findItems, remoteFor, prSelection } from "./github.js";
+import { parseRemotes, pickRepo, ghFailure, classifyRejection, parseChecks, BUCKETS, ago, since, writeOutcome, matchingIds, commentLanded, exactNumber, findItems, remoteFor, prSelection,
+  sameRepo, parseRepoInput, spaceRecord, withAdded, withRemoved, withSelected } from "./github.js";
 import { sizedPart, panelSize, partPx, scaler, PILL_SLOT } from "./part-size.js";
 import { SIDES, nextSide, sideOf, shareKey, twelfth, shareOf, shareAt } from "./part-split.js";
 
-const POLL = 60000, BACKOFF = 300000, LIMIT = 100, REPOS = "my-github.repos";
+// Each space's added repos and pick (github.js spaceRecord).
+const POLL = 60000, BACKOFF = 300000, LIMIT = 100, SPACES = "my-github.spaces";
 // The open PR, for the my-changes block below the PRs panel (props.source "pr").
 const PR_SELECTION = "pr.selection";
 const ISSUE = "number,title,state,author,labels,updatedAt,url", PR = `${ISSUE},isDraft,headRefName,baseRefName,reviewDecision`;
@@ -26,7 +28,7 @@ function location() {
   const space = spaces().find((s) => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id ?? null };
 }
 
 function find(node, id) {
@@ -51,7 +53,6 @@ function findRequest(panel, shown) {
   return r?.panel === panel && Date.now() - r.at < 2000 && `${r.space}|${r.tab}` === here() && shown ? r : null;
 }
 
-const slot = (where) => `${where.on ?? ""}|${where.root}`;
 const cap = (s) => s[0].toUpperCase() + s.slice(1);
 
 export default class GitHub extends View {
@@ -72,6 +73,11 @@ export default class GitHub extends View {
     this.input.on("submit", (_e, cx) => { this.search = this.input.value().trim(); this.refresh(cx); });
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    // Adding a repo: `adding` is the name being checked; addGen drops an answer a Cancel or newer Add replaced.
+    this.addInput = InputState.new({ placeholder: "owner/repo or GitHub link" }); this.addGen = 0; this.addHandle = cx.focus_handle();
+    this.addInput.on("submit", (_e, cx) => this.addRepo(cx));
+    this.addInput.on("focus", (_e, cx) => { this.addTyping = this.addLanded = true; cx.notify(); });
+    this.addInput.on("blur", (_e, cx) => { this.addTyping = false; cx.notify(); });
     this.query = ""; this.findHandle = cx.focus_handle(); this.findInput = InputState.new({ placeholder: "Find number or title in loaded items" });
     this.findInput.on("change", (_e, cx) => { this.query = this.findInput.value().trim(); cx.notify(); });
     this.findInput.on("submit", (_e, cx) => this.findSubmit(cx));
@@ -97,32 +103,46 @@ export default class GitHub extends View {
   due() { return !this.stopped && Date.now() >= (this.backoffUntil ?? 0) && Date.now() - this.loadedAt >= POLL; }
 
   // Where to look and which repo was chosen there; a change means a fresh load.
-  stamp(loc = location()) { return JSON.stringify([loc, shared(REPOS) ?? null]); }
+  stamp(loc = location()) { return JSON.stringify([loc, spaceRecord(shared(SPACES), loc.space)]); }
 
   get limited() { return this.items.length >= LIMIT; }
 
-  async resolve({ cwd, on }) {
-    if (!cwd) return { error: "No folder" };
-    const [top, config] = await Promise.all([
-      exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }),
-      exec("git", ["config", "--get-regexp", "^remote\\..*\\.(url|gh-resolved)$"], { cwd, on }),
-    ]);
-    if (top.code !== 0) return { error: "Not a git repository" };
-    // Exit 1 is "no remotes"; anything higher is git failing.
-    if (config.code > 1) return { error: `git config failed: ${(config.stderr || config.stdout).trim()}` };
-    const where = { root: top.stdout.trim(), on }, remotes = parseRemotes(config.stdout);
-    const picked = pickRepo({ saved: shared(REPOS)?.[slot(where)], remotes });
-    return { ...where, ...picked, remote: picked.repo ? remoteFor(remotes, picked.repo) : null };
+  // The clone under the folder gives its upstream and origin; the space adds its own repos. A folder with no clone
+  // (`problem`) still shows the added ones.
+  async resolve({ cwd, on, space }) {
+    const record = spaceRecord(shared(SPACES), space);
+    let root = null, remotes = [], problem = cwd ? null : "No folder";
+    if (cwd) {
+      try {
+        const [top, config] = await Promise.all([
+          exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }),
+          exec("git", ["config", "--get-regexp", "^remote\\..*\\.(url|gh-resolved)$"], { cwd, on }),
+        ]);
+        // Exit 1 is "no remotes"; anything higher is git failing.
+        if (top.code !== 0) problem = "Not a git repository";
+        else if (config.code > 1) problem = `git config failed: ${(config.stderr || config.stdout).trim()}`;
+        else { root = top.stdout.trim(); remotes = parseRemotes(config.stdout); }
+      } catch (e) { problem = classifyRejection(e, on).message; }
+    }
+    const where = { space, on, root, problem }, picked = pickRepo({ ...record, remotes });
+    if (picked.error) return { ...where, error: problem ?? picked.error };
+    return { ...where, ...picked, remote: root ? remoteFor(remotes, picked.repo) : null };
   }
 
-  gh(args, where) { return exec("gh", [...args, "-R", `github.com/${where.repo}`], { cwd: where.root, on: where.on }); }
+  // `-R` names the repo, so gh runs in the machine's home: the folder may be no clone, or another one.
+  gh(args, where) { return exec("gh", [...args, "-R", `github.com/${where.repo}`], { on: where.on }); }
 
   // `manual`: the Refresh button, which also reads the open PR's changes again.
   refresh(cx, manual = false) {
-    const gen = ++this.gen, loc = location(), stamp = this.stamp(loc);
-    // Another place or repo choice: nothing from the old one may show while this one loads, or after it fails.
+    const gen = ++this.gen, loc = location(), stamp = this.stamp(loc), pick = spaceRecord(shared(SPACES), loc.space).selected;
+    const context = JSON.stringify([loc.space, loc.on]);
+    if (context !== this.context) { this.context = context; this.choosing = false; this.cancelAdd(); }
+    // Another place, or a pick of a repo not shown: nothing from the old one may show while this one loads, or after it
+    // fails. Other changes to the space's repos reload what is shown.
     if (stamp !== this.stamped) {
-      this.stamped = stamp; this.where = null; this.key = null; this.error = null; this.clearList(); this.closeFind();
+      const place = JSON.stringify(loc), moved = place !== this.place || (pick !== this.pick && !sameRepo(pick, this.where?.repo));
+      this.stamped = stamp; this.place = place; this.pick = pick;
+      if (moved) { this.where = null; this.key = null; this.error = null; this.clearList(); this.closeFind(); }
     }
     this.loading = true; this.stopped = false;
     cx.spawn(async (cx) => {
@@ -133,7 +153,7 @@ export default class GitHub extends View {
         if (key !== this.key) {
           this.key = key; this.clearList();
         }
-        this.where = where; this.choosing = this.choosing && Boolean(where.choices);
+        this.where = where;
         if (where.error) throw { message: where.error };
         const args = [this.k.cmd, "list", "--state", this.filter, "--limit", String(LIMIT), "--json", this.k.list, ...(this.search ? ["--search", this.search] : [])];
         const items = JSON.parse(must(await this.gh(args, where)));
@@ -339,8 +359,68 @@ export default class GitHub extends View {
   }
 
   choose(repo, cx) {
-    setShared(REPOS, { ...(shared(REPOS) ?? {}), [slot(this.where)]: repo });
+    if (!this.where?.space) return;
+    setShared(SPACES, withSelected(shared(SPACES), this.where.space, repo));
     this.choosing = false; cx.notify();
+  }
+
+  // Checked with gh on the space's machine, then stored under GitHub's own spelling and picked. An answer is dropped
+  // when a Cancel or newer Add replaced it, and refused when the space or machine changed meanwhile.
+  addRepo(cx) {
+    const repo = parseRepoInput(this.addInput.value()), loc = location(), gen = ++this.addGen;
+    this.addError = repo ? null : "Type owner/repo or a github.com link";
+    this.adding = repo && loc.space ? repo : null;
+    cx.notify();
+    if (!this.adding) return;
+    cx.spawn(async (cx) => {
+      let name = null, error = null;
+      try { name = JSON.parse(must(await exec("gh", ["repo", "view", `github.com/${repo}`, "--json", "nameWithOwner"], { on: loc.on }))).nameWithOwner; }
+      catch (e) { error = this.classify(e, false).message; }
+      if (gen !== this.addGen) return;
+      const now = location();
+      this.adding = null;
+      if (now.space !== loc.space || now.on !== loc.on) this.addError = `Not added: the space changed while checking ${repo}`;
+      else if (error) this.addError = error;
+      else { setShared(SPACES, withAdded(shared(SPACES), loc.space, name)); this.cancelAdd(); }
+      cx.notify();
+    });
+  }
+
+  // Focused again a moment later unless it landed, as openFind does.
+  openAdd(cx) {
+    this.addOpen = true; this.addLanded = false; this.addInput.focus();
+    const at = this.context;
+    cx.timer.after(600, () => { if (this.addOpen && !this.addLanded && this.choosing && this.context === at && this.visible()) this.addInput.focus(); });
+    cx.notify();
+  }
+
+  cancelAdd() { this.addGen++; this.adding = null; this.addError = null; this.addOpen = false; this.addInput.set_value(""); }
+
+  removeRepo(repo, cx) {
+    const w = this.where;
+    if (!w?.space) return;
+    setShared(SPACES, withRemoved(shared(SPACES), w.space, repo));
+    cx.notify();
+  }
+
+  // The space's repos to switch between; added ones can be removed, and + Add opens a field for another.
+  chooser(w, t) {
+    const added = spaceRecord(shared(SPACES), w.space).added, stop = (_e, cx) => cx.stop_propagation();
+    return v_flex().px(10).py(6).gap(6).border_b(1).border_color(t.border).text_size(z(11)).text_color(t.muted)
+      .child(h_flex().flex_wrap().gap(4).items_center()
+        .children((w.choices ?? []).map((c) => this.chip(`choose-${c}`, c, c === w.repo, (cx) => this.choose(c, cx), t)
+          .when(added.some((r) => sameRepo(r, c)), (e) => e.pr(4).gap(4).child(div().id(`remove-${c}`).size(z(16)).flex().items_center().justify_center().rounded(4)
+            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(`Remove ${c} from this space`)
+            .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.removeRepo(c, cx); })
+            .child(svg("mods/my-github/x.svg").size(z(10)))))))
+        .when(!this.addOpen, (e) => e.child(this.chip("add-repo", "+ Add repo", false, (cx) => this.openAdd(cx), t))))
+      .when(Boolean(this.addOpen), (e) => e.child(h_flex().id("add-row").gap(4).items_center()
+        .track_focus(this.addHandle).on_key_down((e, cx) => { if (e.key === "escape") { this.cancelAdd(); cx.stop_propagation(); cx.notify(); } })
+        .child(div().id("add-box").flex_1().min_w(0).h(z(24)).px(8).flex().items_center().rounded(6).border_1().border_color(this.addTyping ? t.accent : t.border).cursor_text()
+          .on_mouse_down("left", stop).child(Input.new(this.addInput).h_full().text_size(z(11)).text_color(t.foreground)))
+        .child(this.chip("add-ok", this.adding ? "Checking…" : "Add", false, (cx) => this.addRepo(cx), t).border_1().border_color(t.border))
+        .child(this.chip("add-cancel", "Cancel", false, (cx) => { this.cancelAdd(); cx.notify(); }, t))))
+      .when(Boolean(this.addError), (e) => e.child(div().text_color(t.ansi1).child(this.addError)));
   }
 
   button(id, icon, tip, onClick, t, spinning = false) {
@@ -495,16 +575,15 @@ export default class GitHub extends View {
         .child(div().flex_none().font_semibold().child(this.k.title))
         .when(this.items.length > 0, (e) => e.child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(z(10)).text_color(t.muted).child(this.query ? `${items.length} of ${this.items.length}` : this.limited ? `${LIMIT}+` : String(this.items.length))))
         .child(div().flex_1())
-        .when(w?.choices?.length > 1, (e) => e.child(div().id("repo").min_w(0).max_w(180).h(z(22)).px(8).flex().items_center().rounded(6).cursor_pointer().text_size(z(11)).text_color(t.muted)
+        .when(Boolean(w?.space), (e) => e.child(div().id("repo").min_w(0).max_w(180).h(z(22)).px(8).flex().items_center().rounded(6).cursor_pointer().text_size(z(11)).text_color(t.muted)
           .when(Boolean(this.choosing), (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.choosing = !this.choosing; cx.notify(); })
-          .child(div().min_w(0).truncate().child(`${repo} ▾`))))
-        .when(w?.choices?.length <= 1, (e) => e.child(div().min_w(0).truncate().text_size(z(11)).text_color(t.dim).child(repo)))
+          .tooltip(repo && w.problem ? `${repo} · ${w.problem}: no local clone` : "Switch or add repos for this space")
+          .child(div().min_w(0).truncate().child(`${repo ?? "Add repo"} ▾`))))
         .when(Boolean(repo) && this.kind === "issues", (e) => e.child(this.button("new-issue", "mods/my-github/plus.svg", "New issue on GitHub", (cx) => cx.open_url(`https://github.com/${repo}/issues/new/choose`), t)))
         .when(Boolean(repo), (e) => e.child(this.button("open-repo", "mods/my-github/external.svg", "Open on GitHub", (cx) => cx.open_url(`https://github.com/${repo}/${this.k.path}`), t)))
         .when(Boolean(this.selected), (e) => e.child(this.button("github-side", `mods/my-github/panel-${this.side}.svg`, `List on the ${this.side} · move it`, (cx) => this.moveList(cx), t)))
         .child(this.button("refresh", "mods/my-github/refresh.svg", "Refresh", (cx) => this.refresh(cx, true), t, this.loading)))
-      .when(Boolean(w?.choices) && this.choosing, (e) => e.child(h_flex().flex_wrap().px(10).py(6).gap(4).border_b(1).border_color(t.border).text_size(z(11)).text_color(t.muted)
-        .children(w.choices.map((c) => this.chip(`choose-${c}`, c, c === repo, (cx) => this.choose(c, cx), t)))))
+      .when(Boolean(w?.space) && this.choosing, (e) => e.child(this.chooser(w, t)))
       .child(h_flex().flex_wrap().flex_none().px(10).py(5).gap(4).items_center().border_b(1).border_color(t.border).text_size(z(11)).text_color(t.muted)
         .children(this.k.filters.map((f) => this.chip(`filter-${f}`, cap(f), this.filter === f, (cx) => this.setFilter(f, cx), t)))
         .child(div().id("search").flex_1().min_w(120).h(z(24)).px(8).flex().items_center().rounded(6).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()

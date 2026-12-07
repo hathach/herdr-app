@@ -1,7 +1,7 @@
 // node --no-warnings --test mods/my-github/github.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRemote, parseRemotes, ghDefault, pickRepo, remoteFor, prSelection, classifyError, classifyRejection, parseChecks, ago, since, writeOutcome, matchingIds, commentLanded, exactNumber, findItems } from "./github.js";
+import { parseRemote, parseRemotes, ghDefault, pickRepo, remoteFor, parseRepoInput, spaceRecord, withAdded, withRemoved, withSelected, prSelection, classifyError, classifyRejection, parseChecks, ago, since, writeOutcome, matchingIds, commentLanded, exactNumber, findItems } from "./github.js";
 
 test("parseRemote reads ssh, scp-like and https URLs", () => {
   const want = { host: "github.com", repo: "hathach/tinyusb" };
@@ -35,18 +35,18 @@ const r = (remote, repo, host = "github.com", resolved) => ({ remote, host, repo
 test("pickRepo precedence", () => {
   const remotes = [r("origin", "me/x"), r("upstream", "org/x")];
   assert.deepEqual(pickRepo({ remotes }), { repo: "org/x", choices: ["org/x", "me/x"] });
-  assert.equal(pickRepo({ remotes, saved: "me/x" }).repo, "me/x");
+  assert.equal(pickRepo({ remotes, selected: "me/x" }).repo, "me/x");
   const resolved = [r("origin", "me/x", "github.com", "base"), r("upstream", "org/x")];
   assert.equal(pickRepo({ remotes: resolved }).repo, "me/x");
-  assert.equal(pickRepo({ remotes: resolved, saved: "org/x" }).repo, "org/x");
-  // A saved choice that is no longer origin or upstream is ignored.
-  assert.equal(pickRepo({ remotes, saved: "gone/x" }).repo, "org/x");
+  assert.equal(pickRepo({ remotes: resolved, selected: "org/x" }).repo, "org/x");
+  // A pick that is no longer origin or upstream is ignored.
+  assert.equal(pickRepo({ remotes, selected: "gone/x" }).repo, "org/x");
 });
 
 test("pickRepo never shows other forks", () => {
   const forks = [r("a", "a/x"), r("origin", "me/x"), r("b", "b/x")];
   assert.deepEqual(pickRepo({ remotes: forks }), { repo: "me/x", choices: ["me/x"] });
-  assert.equal(pickRepo({ remotes: forks, saved: "a/x" }).repo, "me/x");
+  assert.equal(pickRepo({ remotes: forks, selected: "a/x" }).repo, "me/x");
   assert.deepEqual(pickRepo({ remotes: [r("origin", "me/x"), r("b", "b/x", "github.com", "base")] }), { repo: "me/x", choices: ["me/x"] });
   assert.deepEqual(pickRepo({ remotes: [r("upstream", "org/x"), r("fork", "a/x")] }), { repo: "org/x", choices: ["org/x"] });
   assert.deepEqual(pickRepo({ remotes: [r("fork", "a/x")] }), { error: "No origin or upstream remote" });
@@ -133,10 +133,11 @@ test("findItems matches number or title, every term", () => {
   assert.deepEqual(numbers("nothing"), []);
 });
 
-test("remoteFor: upstream before origin, github.com only, never another fork", () => {
+test("remoteFor: upstream before origin, github.com only", () => {
   assert.equal(remoteFor([r("origin", "org/x"), r("upstream", "org/x")], "org/x").remote, "upstream");
   assert.equal(remoteFor([r("origin", "me/x"), r("upstream", "org/x")], "me/x").remote, "origin");
-  assert.equal(remoteFor([r("fork", "org/x"), r("origin", "me/x")], "org/x"), null);
+  // An added repo may be another remote of the clone.
+  assert.equal(remoteFor([r("fork", "org/x"), r("origin", "me/x")], "org/x").remote, "fork");
   assert.equal(remoteFor([r("origin", "org/x", "ghe.corp")], "org/x"), null);
 });
 
@@ -144,7 +145,7 @@ test("prSelection keeps, relabels or renews the selection", () => {
   const where = { on: null, root: "/r", repo: "org/x", remote: { url: "git@github.com:org/x.git" } };
   const view = { number: 7, title: "T", headRefOid: "h", baseRefOid: "b", baseRefName: "main" };
   const first = prSelection(null, view, where, { gen: 1 });
-  assert.deepEqual(first, { gen: 1, on: null, root: "/r", repo: "org/x", fetchUrl: "git@github.com:org/x.git", number: 7, sha: "h", base: "b", title: "T", baseRef: "main" });
+  assert.deepEqual(first, { gen: 1, space: null, on: null, root: "/r", repo: "org/x", fetchUrl: "git@github.com:org/x.git", number: 7, sha: "h", base: "b", title: "T", baseRef: "main" });
   assert.equal(prSelection(first, { ...view }, where, { gen: 2 }), first);
   const relabelled = prSelection(first, { ...view, title: "T2" }, where, { gen: 2 });
   assert.equal(relabelled.gen, 1); assert.equal(relabelled.title, "T2");
@@ -154,5 +155,53 @@ test("prSelection keeps, relabels or renews the selection", () => {
   assert.equal(prSelection(first, { ...view, baseRefOid: "b2" }, where, { gen: 2 }).gen, 2);
   assert.equal(prSelection(first, view, { ...where, on: "box" }, { gen: 2 }).gen, 2);
   assert.equal(prSelection(first, view, where, { gen: 2, refresh: true }).gen, 2);
-  assert.equal(prSelection(null, view, { ...where, remote: null }, { gen: 3 }).fetchUrl, null);
+  // An added repo no clone remote matches: nothing to diff or fetch locally.
+  const added = prSelection(null, view, { ...where, space: "s1", repo: "a/b", remote: null }, { gen: 3 });
+  assert.deepEqual([added.fetchUrl, added.root, added.space], [null, null, "s1"]);
+  assert.equal(prSelection(first, view, { ...where, space: "s2" }, { gen: 4 }).gen, 4);
+});
+
+test("pickRepo with a space's added repos", () => {
+  const remotes = [r("origin", "me/x"), r("upstream", "org/x")];
+  assert.deepEqual(pickRepo({ remotes, added: ["Org/X", "a/b"] }), { repo: "org/x", choices: ["org/x", "me/x", "a/b"] });
+  assert.equal(pickRepo({ remotes, added: ["a/b"], selected: "A/B" }).repo, "a/b");
+  // A pick that is no longer a choice falls back.
+  assert.equal(pickRepo({ remotes, selected: "gone/x" }).repo, "org/x");
+  // No clone, no remote, or only other hosts: the added repos alone, first by default.
+  assert.deepEqual(pickRepo({ added: ["a/b", "c/d"] }), { repo: "a/b", choices: ["a/b", "c/d"] });
+  assert.equal(pickRepo({ remotes: [r("origin", "a/b", "gitlab.com")], added: ["c/d"] }).repo, "c/d");
+  assert.deepEqual(pickRepo({ added: [] }), { error: "No origin or upstream remote" });
+});
+
+test("remoteFor matches any github.com remote, upstream and origin first", () => {
+  const remotes = [r("fork", "a/x"), r("origin", "me/x"), r("upstream", "org/x"), r("dup", "org/x"), r("lab", "c/d", "gitlab.com")];
+  assert.equal(remoteFor(remotes, "ORG/x").remote, "upstream");
+  assert.equal(remoteFor(remotes, "a/x").remote, "fork");
+  assert.equal(remoteFor(remotes, "c/d"), null);
+  assert.equal(remoteFor(remotes, "z/z"), null);
+});
+
+test("parseRepoInput", () => {
+  for (const ok of ["o/r", " o/r ", "github.com/o/r", "https://github.com/o/r", "http://www.github.com/o/r.git", "https://github.com/o/r/pull/3",
+    "https://github.com/o/r?tab=x", "https://GitHub.com/o/r/"]) assert.equal(parseRepoInput(ok), "o/r", ok);
+  assert.equal(parseRepoInput("o/r.git"), "o/r.git");
+  for (const bad of ["", "o", "o/r/x", "gitlab.com/o/r", "https://evil.com/github.com/o/r", "https://github.com.evil.com/o/r",
+    "https://u@github.com/o/r", "https://github.com@evil.com/o/r", "../r", "o/..", "o r/x", "https://github.com/o"]) assert.equal(parseRepoInput(bad), null, bad);
+});
+
+test("space records: add, select, remove", () => {
+  assert.deepEqual(spaceRecord(undefined, "s"), { added: [], selected: null });
+  let m = withAdded({ other: { added: ["z/z"], selected: "z/z" } }, "s", "a/b");
+  assert.deepEqual(m.s, { added: ["a/b"], selected: "a/b" });
+  assert.deepEqual(m.other, { added: ["z/z"], selected: "z/z" });
+  m = withAdded(m, "s", "c/d");
+  m = withAdded(m, "s", "A/B");
+  assert.deepEqual(m.s, { added: ["a/b", "c/d"], selected: "a/b" });
+  m = withSelected(m, "s", "c/d");
+  assert.deepEqual(withRemoved(m, "s", "A/B").s, { added: ["c/d"], selected: "c/d" });
+  // A removed pick stays recorded: still picked while it is the clone's own remote, passed over otherwise.
+  m = withRemoved(m, "s", "c/d");
+  assert.deepEqual(m.s, { added: ["a/b"], selected: "c/d" });
+  assert.equal(pickRepo({ remotes: [r("origin", "c/d")], ...m.s }).repo, "c/d");
+  assert.equal(pickRepo({ remotes: [r("origin", "me/x")], ...m.s }).repo, "me/x");
 });

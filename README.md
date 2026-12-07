@@ -17,7 +17,7 @@ My customizations for the [Herdr](https://herdr.dev) desktop app, tracked in pla
   them, or copy their text.
 - [Text view](#text-view): the diff as text in a read-only editor, to select and copy any part of it.
 - [Issues and PRs](#issues-and-prs) through `gh`: list, filter, search, detail with comments and checks, comment,
-  close/reopen, and the open PR's changed files and diff.
+  close/reopen, and the open PR's changed files and diff; any GitHub repo can be added to a space.
 - [Git](#git): a repo's branches and commits, and the picked commit's changed files and diff.
 - [Find](#find): one key for every panel, `ctrl-shift-s`.
 - [Sizes and placement](#sizes-and-placement): text size per panel and per part of a panel; lists on any side of their
@@ -102,15 +102,21 @@ selects and copies too.
 ### Issues and PRs
 
 `mods/my-github`: Issues and PRs panels for the focused repo through `gh` on the repo's machine: list, filter, search,
-detail with comments and PR checks below a list resizable in twelfths, comment, close/reopen behind a confirm. Only
-the `upstream` and `origin` remotes count, never other forks: the one picked in the panel, else
-`gh repo set-default`'s, else `upstream`, else `origin`; github.com only.
+detail with comments and PR checks below a list resizable in twelfths, comment, close/reopen behind a confirm;
+github.com only.
+
+The repo label (▾) switches between the focused clone's `upstream` and `origin` remotes (never other forks on their
+own) and the repos added to the space. **+ Add repo** takes `owner/repo` or a github.com link and checks it with
+`gh repo view` on that same machine; × removes an added one. A space keeps its added repos and its pick (shared
+`my-github.spaces`, by space id), and shows them even in a folder with no clone. The pick: the space's, else
+`gh repo set-default`'s, else `upstream`, else `origin`, else the first added. A detached Issues or PRs window copies
+the list when its window is first set up, then keeps its own.
 
 The PRs panel's lower half (my-changes) shows the open pull request's head against its merge base with the base, from
 the local clone (renames show as a delete and an add). A head or base not in the clone shows a Fetch button that
 fetches exactly those commits from the repo's GitHub remote, objects only (no refs, FETCH_HEAD, tags or commit graph);
 a shallow clone, unrelated history, several merge bases or a head already in its base show why there is no
-comparison.
+comparison. An added repo that no remote of the clone has shows no local diff.
 
 ### Git
 

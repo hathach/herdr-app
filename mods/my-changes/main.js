@@ -126,11 +126,16 @@ export default class Changes extends View {
   }
 
   where() { return this.pinned ?? location(); }
+  // The pick this copy follows; my-github's pull request only while its space is the one shown.
+  following() {
+    const pick = this.source && shared(this.selection);
+    return pick && this.source === "pr" && pick.space && pick.space !== spaces().find((s) => s.active)?.id ? null : pick;
+  }
   // The Git copy keys by the repo a folder resolved to, so focus moving inside one repo keeps the view.
   repoOf(where) { return (this.source && this.roots.get(JSON.stringify(where))) || where; }
   placeKey() { return JSON.stringify(this.repoOf(this.where())); }
   key() {
-    const pick = this.source && shared(this.selection);
+    const pick = this.following();
     // The pick's identity as well as its gen: a reloaded publisher counts gens from the start again.
     const scope = this.source ? `${this.source}:${JSON.stringify(pick && [pick.on, pick.root, pick.repo, pick.number, pick.sha, pick.base, pick.gen])}` : this.scope;
     return JSON.stringify({ ...this.repoOf(this.where()), scope });
@@ -238,13 +243,16 @@ export default class Changes extends View {
         this.message = ""; this.input.set_value(""); this.watched = null;
       }
     }
+    // An added repo's pull request that no remote of this clone has: nothing to diff or fetch here.
+    const pick = this.source === "pr" && this.following();
+    if (pick && !pick.root) { this.root = null; this.open = null; this.files = []; this.setLines([]); this.error = `Local diff unavailable: ${pick.repo} has no clone here`; return; }
     if (!cwd) return;
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
         // A cached root is trusted while the pick agrees with it; a pick for another repo asks again (a folder can
         // become a repo of its own).
-        const folder = JSON.stringify({ cwd, on }), known = this.source && this.roots.get(folder), pick = known && shared(this.selection);
+        const folder = JSON.stringify({ cwd, on }), known = this.source && this.roots.get(folder), pick = known && this.following();
         const trusted = known && (!pick || (pick.root === known.root && pick.on === known.on));
         const top = trusted ? { code: 0, stdout: known.root } : await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
         if (this.source) { if (top.code === 0) this.roots.set(folder, { root: top.stdout.trim(), on }); else this.roots.delete(folder); }
@@ -313,7 +321,7 @@ export default class Changes extends View {
   // The pick, when it is for this repo: my-git's commit against its first parent (nothing, for a root commit), or
   // my-github's pull request head against where it left its base.
   async loadCommit(root, on, context, cx) {
-    const pick = shared(this.selection), commit = pick?.on === on && pick?.root === root ? pick : null, pr = this.source === "pr";
+    const pick = this.following(), commit = pick?.on === on && pick?.root === root ? pick : null, pr = this.source === "pr";
     const git = (args) => exec("git", [...HISTORY, ...args], { cwd: root, on });
     let files = [], changed = [], base = null, revs = null;
     try {
@@ -726,17 +734,18 @@ export default class Changes extends View {
   // The open pull request, in the scope bar's place. Its title and base name come from the current pick: a same-gen
   // pick changed only those, without a new diff.
   prLine(t) {
-    const c = this.picked, pick = shared(this.selection), p = c && pick?.gen === c.gen ? pick : c;
+    // A pick with no clone (an added repo's) shows its number and title only.
+    const c = this.picked, pick = this.following(), p = c ? (pick?.gen === c.gen ? pick : c) : pick && !pick.root ? pick : null;
     return h_flex().id("pr-line").h(z(34)).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).text_size(z(11)).text_color(t.muted)
+      .when(Boolean(p), (e) => e.child(div().flex_none().text_color(t.dim).child(`#${p.number}`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(p.title)))
       .when(Boolean(c), (e) => e.tooltip(`#${p.number} ${p.title}\nhead ${c.sha}\nbase ${p.baseRef} ${c.base}${c.parent ? `\nmerge base ${c.parent}` : ""}`)
-        .child(div().flex_none().text_color(t.dim).child(`#${p.number}`))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(p.title))
         .when(Boolean(c.parent), (e) => e.child(div().flex_none().max_w(160).truncate().px(5).rounded(4).border_1().border_color(t.border).text_color(t.dim)
           .child(`vs ${p.baseRef} @ ${c.parent.slice(0, 7)}`)))
         .when(Boolean(c.tips && c.fetchUrl), (e) => e.child(this.headerButton("pr-fetch", "mods/my-changes/fetch.svg", false,
           this.fetching ? "Fetching…" : `Fetch ${c.tips} from GitHub`,
           (cx) => this.fetchPr(cx), t, this.fetching))))
-      .when(!c, (e) => e.child(div().text_color(t.dim).child(pick ? "Loading…" : "Pick a pull request above")));
+      .when(!p, (e) => e.child(div().text_color(t.dim).child(pick ? "Loading…" : "Pick a pull request above")));
   }
 
   render(cx) {

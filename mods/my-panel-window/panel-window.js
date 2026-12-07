@@ -26,6 +26,6 @@ export function companionLayout(node, panel, main) {
 
 // A new companion's shared state: shown on its layout, past the welcome, with the panel's text size and repo choices.
 export function companionShared(get, panel) {
-  const keys = ["workspace.panels", "my-github.repos", `panel.text_size.${panel}`];
+  const keys = ["workspace.panels", "my-github.spaces", `panel.text_size.${panel}`];
   return { layout: "my-panel", "frame.welcomed": "finished", ...Object.fromEntries(keys.map((k) => [k, get(k)]).filter(([, v]) => v != null)) };
 }
