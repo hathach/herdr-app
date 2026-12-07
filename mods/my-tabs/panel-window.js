@@ -18,8 +18,9 @@ export const withEntry = (windows, panel, change) => ({ ...(windows ?? {}), [pan
 // its own, which the panel mods read to know they are shown.
 export function companionLayout(node, panel, main) {
   const { hidden, size, ...body } = node;
-  return { id: "root", type: "column", title: `Panel: ${PANELS[panel]?.[0] ?? panel}`, background: "canvas", padding: [4, 8], children: [
-    { id: "panel-title", type: "block", size: { px: 32 }, content: { mod: "my-panel-window", props: { panel, main } } },
+  // Its title bar is the window's (GNOME draws none on Wayland), dragged to move it.
+  return { id: "root", type: "column", title: `Panel: ${PANELS[panel]?.[0] ?? panel}`, titlebar: "none", background: "canvas", padding: [4, 8], children: [
+    { id: "panel-title", type: "block", size: { px: 32 }, window_drag: true, content: { mod: "my-panel-window", props: { panel, main } } },
     { id: "panel", type: "column", children: [{ id: "panel-body", type: "stack", active: panel, children: [body] }] }] };
 }
 

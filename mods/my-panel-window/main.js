@@ -1,8 +1,8 @@
-// The title bar of a detached side panel's own window (my-tabs' companion.sh starts it): the panel's name, its text size
-// and Dock. The window follows the main window's focused space, tab and pane.
+// The title bar of a detached side panel's own window (my-tabs' companion.sh starts it): the panel's name, its text size,
+// Dock and the window buttons; drag it to move the window. The window follows the main window's focused space, tab and pane.
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { props, theme, shared, setShared, run, exec, focused, readTextFile, watchFolder, setWindowTitle, nextCommand, checking } from "herdr";
+import { props, theme, shared, setShared, run, exec, focused, window, readTextFile, watchFolder, setWindowTitle, nextCommand, checking } from "herdr";
 import { PANELS, focusFile, findRequest } from "./panel-window.js";
 import { baseKey, baseSize } from "./part-math.js";
 
@@ -50,7 +50,7 @@ export default class PanelWindow extends View {
   }
 
   render() {
-    const t = theme(), panel = props()?.panel;
+    const t = theme(), panel = props()?.panel, w = window();
     const [label, icon] = PANELS[panel] ?? ["Panel", null], textKey = baseKey(panel), size = baseSize(shared(textKey));
     const textStep = (id, text, by) => this.button(id, text, `${label} text ${size}px · parts keep their own offsets`, () => {
       const next = baseSize(size + by);
@@ -60,6 +60,10 @@ export default class PanelWindow extends View {
       .when(Boolean(icon), (el) => el.child(svg(icon).size(14).flex_none()))
       .child(div().ml(4).flex_1().min_w(0).truncate().text_color(t.foreground).child(label))
       .child(textStep("text-smaller", "A−", -1)).child(textStep("text-larger", "A+", 1))
-      .child(this.button("dock", svg("mods/my-changes/panel-right.svg").size(14), "Dock in the main window's side panel", () => this.dock(), t));
+      .child(this.button("dock", svg("mods/my-changes/panel-right.svg").size(14), "Dock in the main window's side panel", () => this.dock(), t))
+      .when(w?.buttons, (el) => el.child(div().w(6))
+        .child(this.button("minimize", "−", "Minimize", () => run("window.minimize"), t))
+        .child(this.button("maximize", "□", w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), t))
+        .child(this.button("close-window", svg("mods/pane/close.svg").size(13), "Close", () => run("window.close"), t)));
   }
 }

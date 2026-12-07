@@ -30,6 +30,8 @@ test("companionLayout keeps the side panel's ids around the panel's subtree", ()
     { id: "git-log", type: "block", content: { mod: "my-git" } }] };
   const l = companionLayout(node, "git", "/main");
   assert.deepEqual(l.children.map((c) => c.id), ["panel-title", "panel"]);
+  assert.equal(l.titlebar, "none");
+  assert.equal(l.children[0].window_drag, true);
   assert.deepEqual(l.children[0].content, { mod: "my-panel-window", props: { panel: "git", main: "/main" } });
   const body = l.children[1].children[0];
   assert.equal(body.id, "panel-body");
