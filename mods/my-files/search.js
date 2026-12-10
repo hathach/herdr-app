@@ -16,8 +16,9 @@ export function grepArgs(query, repo) {
 }
 
 // `path\0line\0text\n` records, read in order (a name may hold a newline), up to `HITS`, grouped per file in output
-// order. `more`: hits may be missing: beyond those, past a file's `PER_FILE`, or cut off by exec's output limit.
-export function parseGrep(out) {
+// order, each with its snippet. `more`: hits may be missing: beyond those, past a file's `PER_FILE`, or cut off by
+// exec's output limit.
+export function parseGrep(out, query) {
   const files = new Map();
   let at = 0, count = 0, more = out.length >= EXEC_LIMIT;
   while (at < out.length) {
@@ -25,11 +26,31 @@ export function parseGrep(out) {
     if (end < 0 || count === HITS) { more = true; break; }
     const path = out.slice(at, a), hits = files.get(path) ?? [];
     files.set(path, hits);
-    hits.push({ path, line: Number(out.slice(a + 1, b)), text: out.slice(b + 1, end).replace(/\r$/, "") });
+    const text = out.slice(b + 1, end).replace(/\r$/, "");
+    hits.push({ path, line: Number(out.slice(a + 1, b)), text, snippet: snippet(text, query) });
     if (hits.length === PER_FILE) more = true;
     count++; at = end + 1;
   }
   return { groups: [...files].map(([path, hits]) => ({ path, hits })), count, more };
+}
+
+// A loaded file's lines, and their lowercase forms for case-insensitive finds, made once per file.
+export function fileLines(source) {
+  const lines = source.split("\n").map((line) => line.replace(/\r$/, ""));
+  return { lines, lower: lines.map((line) => line.toLowerCase()) };
+}
+
+// The open file's lines holding the query, as parseGrep gives git's. A line counts even when its highlight can't be
+// placed (matchIn).
+export function findInText(file, path, query) {
+  const exact = exactCase(query), q = exact ? query : query.toLowerCase(), within = exact ? file.lines : file.lower, hits = [];
+  let more = false;
+  for (let i = 0; i < within.length; i++) {
+    if (!within[i].includes(q)) continue;
+    if (hits.length === HITS) { more = true; break; }
+    hits.push({ path, line: i + 1, text: file.lines[i], snippet: snippet(file.lines[i], query) });
+  }
+  return { groups: hits.length ? [{ path, hits }] : [], count: hits.length, more };
 }
 
 // The query's place in a line as [start, end) UTF-16 indexes, or null when JavaScript's case folding can't map it

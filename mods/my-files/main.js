@@ -4,7 +4,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextView } from "gpui-base";
 import { languageOf, editorLanguage, editorSyntax } from "./syntax.js";
 import { markdownDoc, overBytes } from "./doc.js";
-import { grepArgs, parseGrep, snippet, hitRange } from "./search.js";
+import { grepArgs, parseGrep, fileLines, findInText, hitRange } from "./search.js";
 import { sizedPart, panelSize, partPx, scaler, codeMetrics } from "./part-size.js";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, window, run, layout, shared, setShared } from "herdr";
 
@@ -98,11 +98,11 @@ export default class Files extends View {
     this.saved = new Map(); this.parts = {}; this.loads = 0; this.raw = localStorage.getItem("raw") === "1"; this.side = localStorage.getItem("tree"); if (!Object.keys(SIDES).includes(this.side)) this.side = "left";
     this.share = { across: twelfth(Number(localStorage.getItem("tree:across")) || 5 / 12), down: twelfth(Number(localStorage.getItem("tree:down")) || 5 / 12) };
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.query = ""; this.findHandle = cx.focus_handle(); this.findInput = InputState.new({ placeholder: "Find in repo" });
-    this.mode = localStorage.getItem("find") === "text" ? "text" : "paths"; this.searchGen = 0;
+    this.query = ""; this.findHandle = cx.focus_handle(); this.findInput = InputState.new({ placeholder: "Find" });
+    this.mode = localStorage.getItem("find"); if (!["text", "file"].includes(this.mode)) this.mode = "paths"; this.searchGen = 0;
     this.findInput.on("change", (_e, cx) => { this.query = this.findQuery(); if (this.mode === "text") this.searchSoon(cx); cx.notify(); });
     this.findInput.on("submit", (_e, cx) => {
-      if (this.mode === "text") return this.openFirstHit(cx);
+      if (this.mode !== "paths") return this.openFirstHit(cx);
       const first = this.found()?.list[0]; if (first) this.show(first.path, cx, first.base);
     });
     this.findInput.on("focus", (_e, cx) => { this.findFocused = this.findLanded = true; cx.notify(); });
@@ -197,7 +197,7 @@ export default class Files extends View {
   // result ({ line, text, query }) to select; its file shows as source, whatever the Rendered/Raw choice.
   show(path, cx, base = this.root, hit = null) {
     this.code?.release(); this.code = null; this.source = null; this.doc = null; this.truncated = false; this.file = path; this.fileBase = base; this.fileError = null;
-    this.hit = hit;
+    this.hit = hit; this.fileMemo = null;
     const load = ++this.loads;
     if (!path || !cx) return;
     const context = this.context, on = this.on;
@@ -334,15 +334,15 @@ export default class Files extends View {
 
   // Escape gives the keyboard back to the pane it came from.
   closeFind(back = false) {
-    this.finding = false; this.query = ""; this.findInput?.set_value(""); this.memo = null; this.text = null; this.searchGen++;
+    this.finding = false; this.query = ""; this.findInput?.set_value(""); this.memo = null; this.text = null; this.fileMemo = null; this.searchGen++;
     const f = focused();
     if (back && (f?.pane || f?.terminal)) run("pane.focus", f.pane ? { pane: f.pane } : { terminal: f.terminal });
   }
 
-  // Text keeps the query's spaces: they're part of what it finds.
+  // Text and In file keep the query's spaces: they're part of what they find.
   findQuery() {
     const value = this.findInput.value();
-    return this.mode === "text" ? value : value.trim();
+    return this.mode === "paths" ? value.trim() : value;
   }
 
   setMode(mode, cx) {
@@ -375,9 +375,7 @@ export default class Files extends View {
         const { repo, root } = context.grep;
         const r = await exec("git", grepArgs(query, repo), { cwd: root, on, timeout: 5000 });
         if (r.code > 1) throw new Error(r.stderr.trim().split("\n")[0] || `git grep exited ${r.code}`);
-        const found = parseGrep(r.stdout);
-        for (const hit of found.groups.flatMap(g => g.hits)) hit.snippet = snippet(hit.text, query);
-        result = { root, repo, ...found };
+        result = { root, repo, ...parseGrep(r.stdout, query) };
       } catch (e) { result = { error: /took longer than/.test(String(e)) ? "Search took over 5 s: refine it" : String(e?.message ?? e) }; }
       this.searching = false;
       if (gen === this.searchGen && this.current(context)) {
@@ -389,29 +387,53 @@ export default class Files extends View {
     });
   }
 
-  // Enter before the pause ends searches at once and opens the first hit when it comes, unless typing goes on.
-  openFirstHit(cx) {
-    const hit = this.text?.query === this.query ? this.text.groups?.[0]?.hits[0] : null;
-    if (hit) return this.openHit(hit, cx);
-    if (this.query && this.text?.query !== this.query) { this.openOn = ++this.searchGen; this.search(cx); }
+  // The open file's lines holding the query, kept while the file and query stay; its line index while the file stays.
+  inFile() {
+    if (!this.source || !this.query) return null;
+    if (this.fileMemo?.source !== this.source || this.fileMemo.query !== this.query) {
+      const lines = this.fileMemo?.source === this.source ? this.fileMemo.lines : fileLines(this.source.text);
+      this.fileMemo = { source: this.source, lines, query: this.query, root: this.fileBase, ...findInText(lines, this.file, this.query) };
+    }
+    return this.fileMemo;
   }
 
+  // The line results shown: the open file's (In file) or the repo search's (Text).
+  lines() {
+    return this.mode === "file" ? this.inFile() : this.text;
+  }
+
+  // Enter before the pause ends searches at once and opens the first hit when it comes, unless typing goes on.
+  openFirstHit(cx) {
+    const lines = this.lines(), hit = lines?.query === this.query ? lines.groups?.[0]?.hits[0] : null;
+    if (hit) return this.openHit(hit, cx);
+    if (this.mode === "text" && this.query && this.text?.query !== this.query) { this.openOn = ++this.searchGen; this.search(cx); }
+  }
+
+  // A hit in the file already shown is selected there, checked against the loaded text; another file opens first.
   openHit(hit, cx) {
-    this.show(hit.path, cx, this.text.root, { line: hit.line, text: hit.text, query: this.text.query });
+    const lines = this.lines(), target = { line: hit.line, text: hit.text, query: lines.query };
+    if (!this.source || !this.isOpen(hit.path, lines.root)) return this.show(hit.path, cx, lines.root, target);
+    this.hit = target; this.syncEditor();
+    if (this.code) this.selectHit(cx);
+    cx.notify();
+  }
+
+  isOpen(path, base) {
+    return this.file === path && this.fileBase === base;
   }
 
   findRow(t, found) {
-    const index = this.index?.key === this.context?.key ? this.index : null, text = this.text;
-    const note = this.mode === "text" ? this.textNote() : index?.error ?? (!index ? "Indexing…" : !this.query ? (index.tree ? "Loaded folders only" : "Tracked and untracked, not ignored")
+    const index = this.index?.key === this.context?.key ? this.index : null, paths = this.mode === "paths";
+    const note = !paths ? this.textNote() : index?.error ?? (!index ? "Indexing…" : !this.query ? (index.tree ? "Loaded folders only" : "Tracked and untracked, not ignored")
       : `${found.list.length} found${index.tree ? " in loaded folders" : ""}`);
-    const error = this.mode === "text" ? text?.error : index?.error;
+    const error = paths ? index?.error : this.mode === "text" && this.text?.query === this.query ? this.text.error : null;
     const chip = (mode, label) => this.chip(`find-${mode}`, label, this.mode === mode, cx => { if (this.mode !== mode) this.setMode(mode, cx); }, t);
     return v_flex().id("find").flex_none().px(10).py(5).gap(3).border_b(1).border_color(t.border).text_size(z(11)).text_color(error ? t.ansi1 : t.dim)
       .track_focus(this.findHandle).on_key_down((e, cx) => { if (e.key === "escape") { this.closeFind(true); cx.stop_propagation(); cx.notify(); } })
       .child(h_flex().gap(6).items_center()
         .child(div().id("find-box").flex_1().min_w(0).h(z(24)).px(8).flex().items_center().rounded(6).border_1().border_color(this.findFocused ? t.accent : t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.findInput).h_full().text_size(z(11)).text_color(t.foreground)))
-        .child(h_flex().flex_none().gap(2).text_color(t.muted).child(chip("paths", "Paths")).child(chip("text", "Text")))
+        .child(h_flex().flex_none().gap(2).text_color(t.muted).child(chip("paths", "Paths")).child(chip("text", "Text")).child(chip("file", "In file")))
         .child(this.button("find-close", "mods/my-files/x.svg", "Close find (Esc)", cx => { this.closeFind(); cx.notify(); }, t)))
       .child(div().min_w(0).truncate().child(note));
   }
@@ -420,7 +442,7 @@ export default class Files extends View {
     const list = found.list;
     return v_flex().id("files-found").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(list.slice(0, FOUND).map(({ path, base }) =>
       this.pathLabel(h_flex().id(`found-${base}/${path}`).h(z(28)).flex_none().px(8).gap(7).items_center().rounded(7).cursor_pointer()
-        .when(this.file === path && this.fileBase === base, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.show(path, cx, base)), path, t))).when(list.length > FOUND, el => el.child(div().p(8).text_size(z(11)).text_color(t.dim).child(`Showing the first ${FOUND} of ${list.length}: refine the search`)))
+        .when(this.isOpen(path, base), el => el.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.show(path, cx, base)), path, t))).when(list.length > FOUND, el => el.child(div().p(8).text_size(z(11)).text_color(t.dim).child(`Showing the first ${FOUND} of ${list.length}: refine the search`)))
       .when(!list.length, el => el.child(div().p(8).text_size(z(12)).text_color(t.dim).child("No matching files")));
   }
 
@@ -432,23 +454,28 @@ export default class Files extends View {
   }
 
   textNote() {
-    const text = this.text?.query === this.query ? this.text : null;
+    const count = (r, where) => `${r.count} line${r.count === 1 ? "" : "s"} in ${where}${r.more ? " · results limited: refine" : ""}`;
+    if (this.mode === "file") {
+      const lines = this.inFile();
+      return !this.file ? "Open a file to find in it" : !this.query ? "Lines in the open file · uppercase matches case"
+        : !lines ? this.fileError ?? "Loading file…" : count(lines, "this file");
+    }
+    const text = this.text?.query === this.query ? this.text : null, files = text?.groups?.length;
     if (text?.error) return text.error;
     if (!this.query) return "Text in tracked and untracked files, not ignored · uppercase matches case";
     if (!text) return "Searching…";
-    const n = text.count, files = text.groups.length;
-    return `${n} line${n === 1 ? "" : "s"} in ${files} file${files === 1 ? "" : "s"}${text.repo ? "" : " in this folder"}${text.more ? " · results limited: refine" : ""}`;
+    return count(text, `${files} file${files === 1 ? "" : "s"}${text.repo ? "" : " in this folder"}`);
   }
 
   // The last results stay while the next query runs; the note above says how this one is going.
   textResults(t, z) {
-    const text = this.text, rows = [];
+    const text = this.lines(), rows = [];
     for (const { path, hits } of text?.groups ?? []) {
       rows.push(this.pathLabel(h_flex().id(`text-file-${path}`).h(z(26)).flex_none().px(8).gap(7).items_center().mt(rows.length ? 4 : 0), path, t)
         .child(div().flex_none().text_size(z(11)).text_color(t.dim).child(String(hits.length))));
       for (const hit of hits) {
         const [before, found, after] = hit.snippet;
-        const picked = this.hit && this.file === path && this.fileBase === text.root && this.hit.line === hit.line;
+        const picked = this.hit && this.isOpen(path, text.root) && this.hit.line === hit.line;
         rows.push(h_flex().id(`text-hit-${path}:${hit.line}`).h(z(24)).flex_none().pl(29).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
           .when(picked, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
           .on_click((_e, cx) => this.openHit(hit, cx))
@@ -515,7 +542,7 @@ export default class Files extends View {
 
   body(t, found) {
     const lz = scaler(partPx("files", "list")), part = (box, content, opts) => sizedPart(box, content, { ui: this.parts, panel: "files", t, hide: this.drag, ...opts });
-    const texts = this.finding && this.mode === "text" && Boolean(this.query);
+    const texts = this.finding && Boolean(this.query) && (this.mode === "text" || (this.mode === "file" && Boolean(this.file)));
     const list = part(v_flex().flex_1().min_w(0).min_h(0), texts ? this.textResults(t, lz) : found ? this.results(t, found, lz) : this.tree(t, lz),
       { part: "list", label: texts || found ? "Results" : "File list" });
     if (!this.file) return list;

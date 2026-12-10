@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HITS, PER_FILE, exactCase, grepArgs, parseGrep, matchIn, snippet, hitRange } from "./search.js";
+import { HITS, PER_FILE, exactCase, grepArgs, parseGrep, fileLines, findInText, matchIn, snippet, hitRange } from "./search.js";
 
 test("smart case: an uppercase letter makes the search exact", () => {
   assert.equal(exactCase("foo bar"), false);
@@ -19,35 +19,49 @@ test("the query always follows -e, so a leading dash is text", () => {
   assert.deepEqual(args.slice(-2), ["-e", "-n"]);
 });
 
-const flat = (r) => r.groups.flatMap(g => g.hits);
+const flat = (r) => r.groups.flatMap(g => g.hits).map(({ snippet, ...hit }) => hit);
 
 test("records are read in order; names may hold ':' and newlines", () => {
   const out = "a:b.c\x0012\x00x: y\r\nline\nbreak.txt\x003\x00z\n";
-  const r = parseGrep(out);
+  const r = parseGrep(out, "t");
   assert.deepEqual(flat(r), [{ path: "a:b.c", line: 12, text: "x: y" }, { path: "line\nbreak.txt", line: 3, text: "z" }]);
   assert.deepEqual([r.count, r.more], [2, false]);
 });
 
 test("a record cut off by the output limit is dropped and reported", () => {
-  const r = parseGrep("a\x001\x00x\nb\x002\x00ha");
+  const r = parseGrep("a\x001\x00x\nb\x002\x00ha", "x");
   assert.deepEqual([flat(r), r.more], [[{ path: "a", line: 1, text: "x" }], true]);
-  assert.deepEqual(parseGrep("a\x001"), { groups: [], count: 0, more: true });
+  assert.deepEqual(parseGrep("a\x001", "x"), { groups: [], count: 0, more: true });
+  assert.deepEqual(parseGrep("a\x001\x00 x\n", "x").groups[0].hits[0].snippet, ["", "x", ""]);
 });
 
 test("hits stop at HITS, with more reported", () => {
   const out = Array.from({ length: HITS + 1 }, (_, i) => `f${i % 50}\x00${i + 1}\x00t\n`).join("");
-  const r = parseGrep(out);
+  const r = parseGrep(out, "t");
   assert.equal(r.count, HITS);
   assert.equal(r.more, true);
-  assert.equal(parseGrep(out.slice(0, out.lastIndexOf("f"))).more, false);
-  assert.equal(parseGrep(`f\x001\x00t\n`.repeat(PER_FILE)).more, true, "a file reached PER_FILE");
+  assert.equal(parseGrep(out.slice(0, out.lastIndexOf("f")), "t").more, false);
+  assert.equal(parseGrep(`f\x001\x00t\n`.repeat(PER_FILE), "t").more, true, "a file reached PER_FILE");
   const full = "p\x001\x00" + "x".repeat(8 * 1024 * 1024) + "\n";
-  assert.equal(parseGrep(full).more, true, "output at exec's limit may have been cut between records");
+  assert.equal(parseGrep(full, "x").more, true, "output at exec's limit may have been cut between records");
 });
 
 test("hits group per file in output order", () => {
-  const r = parseGrep("a\x001\x00x\nb\x002\x00x\na\x005\x00x\n");
+  const r = parseGrep("a\x001\x00x\nb\x002\x00x\na\x005\x00x\n", "x");
   assert.deepEqual(r.groups.map(g => [g.path, g.hits.map(h => h.line)]), [["a", [1, 5]], ["b", [2]]]);
+});
+
+test("finding in the open file lists its lines like git's records, smart case and capped", () => {
+  const find = (text, query) => findInText(fileLines(text), "f.c", query);
+  const r = find("int a;\r\nInt b;\nnone\n  int c;", "int");
+  assert.deepEqual(r.groups[0].hits.map(h => [h.line, h.text]), [[1, "int a;"], [2, "Int b;"], [4, "  int c;"]]);
+  assert.deepEqual(r.groups[0].hits[2].snippet, ["", "int", " c;"]);
+  assert.equal(find("int a;\nInt b;", "Int").count, 1);
+  assert.deepEqual(find("x", "y"), { groups: [], count: 0, more: false });
+  assert.deepEqual(find("İ needle\nplain needle", "needle").groups[0].hits.map(h => [h.line, h.snippet]),
+    [[1, ["İ needle", "", ""]], [2, ["plain ", "needle", ""]]], "a line whose case folding changes length still counts");
+  const many = find("x\n".repeat(HITS + 1), "x");
+  assert.deepEqual([many.count, many.more], [HITS, true]);
 });
 
 test("a match maps by case-folded index only when folding keeps the length", () => {
@@ -103,7 +117,7 @@ test("git grep with these arguments gives the records parseGrep reads", () => {
     git("add", "tracked.c", "many.txt");
     const run = (query, repo = true) => {
       const r = spawnSync("git", ["-c", "grep.column=true", "-c", "color.grep=always", ...grepArgs(query, repo)], { cwd: dir, encoding: "utf8" });
-      return { code: r.status, ...parseGrep(r.stdout) };
+      return { code: r.status, ...parseGrep(r.stdout, query) };
     };
     const r = run("needle");
     assert.equal(r.code, 0);
