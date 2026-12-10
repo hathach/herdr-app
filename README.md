@@ -10,7 +10,7 @@ My customizations for the [Herdr](https://herdr.dev) desktop app, tracked in pla
 
 - [Side panel](#side-panel): Files, Changes, Issues, PRs and Git views from tab-bar buttons.
 - [Detached panels](#detached-panels): any side panel in its own window, to put on another monitor.
-- [Files](#files): the tree and a file preview together.
+- [Files](#files): the tree and a file preview together, and text find in the repo's files.
 - [Changes](#changes): uncommitted or branch changes as a folder tree, side-by-side or unified diffs with syntax
   colours, 20 more unchanged lines per click, a commit box and an open-in-a-pane button.
 - [Line selection](#line-selection): select diff lines and copy their reference (`path:L6-L8`) to ask an agent about
@@ -67,6 +67,20 @@ selects and copies too.
   the source with a note saying why: Herdr's Markdown view lays out larger documents for seconds, and a big table again
   on every redraw. reST sources over 64K characters show uncoloured, since the editor's reST colouring takes seconds.
 - Links open in the browser (http, https, mailto); relative links do nothing yet. Images and raw HTML don't render.
+
+#### Text find
+
+The find row's Paths/Text switch finds text in files through `git grep` on the repo's machine, so a remote space needs
+only git there:
+
+- Literal text, spaces included; an uppercase letter makes it match case. It searches as typing pauses.
+- Tracked and untracked files, not ignored, binary files skipped; outside a repo, the focused folder (`--no-index`, not
+  ignored).
+- Lines grouped by file with the match marked, at most 20 per file and 200 in all ("results limited" says some are left
+  out); a search stops after 5 s.
+- Enter opens the first hit, a click any hit: the preview shows the file's source (Markdown and reST too, until
+  Rendered is picked), scrolled to the line with the match selected and the keyboard in the preview. A line that
+  changed since the search, or one past the preview's first 400k characters, gets a note instead.
 
 ### Changes
 
@@ -133,7 +147,8 @@ nothing), with its own view and text size settings.
 `ctrl-shift-s` opens the side panel's find row (its shown panel, else Files; with the side panel closed, an open
 [detached panel](#detached-panels)'s):
 
-- Files finds a path in the whole repo (tracked and untracked, not ignored; outside a repo, the loaded folders).
+- Files finds a path in the whole repo (tracked and untracked, not ignored; outside a repo, the loaded folders). Its
+  Text switch (the panel remembers it) finds text in those files instead: see [Text find](#text-find).
 - Changes and Git filter changed files.
 - Issues and PRs find a loaded number or title (Enter on a number opens it even when it isn't loaded). In the PRs
   panel the key finds pull requests; the PR's changed files have their own find button in the header.

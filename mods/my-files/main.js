@@ -4,6 +4,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextView } from "gpui-base";
 import { languageOf, editorLanguage, editorSyntax } from "./syntax.js";
 import { markdownDoc, overBytes } from "./doc.js";
+import { grepArgs, parseGrep, snippet, hitRange } from "./search.js";
 import { sizedPart, panelSize, partPx, scaler, codeMetrics } from "./part-size.js";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, window, run, layout, shared, setShared } from "herdr";
 
@@ -97,9 +98,13 @@ export default class Files extends View {
     this.saved = new Map(); this.parts = {}; this.loads = 0; this.raw = localStorage.getItem("raw") === "1"; this.side = localStorage.getItem("tree"); if (!Object.keys(SIDES).includes(this.side)) this.side = "left";
     this.share = { across: twelfth(Number(localStorage.getItem("tree:across")) || 5 / 12), down: twelfth(Number(localStorage.getItem("tree:down")) || 5 / 12) };
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.query = ""; this.findHandle = cx.focus_handle(); this.findInput = InputState.new({ placeholder: "Find file in repo" });
-    this.findInput.on("change", (_e, cx) => { this.query = this.findInput.value().trim(); cx.notify(); });
-    this.findInput.on("submit", (_e, cx) => { const first = this.found()?.list[0]; if (first) this.show(first.path, cx, first.base); });
+    this.query = ""; this.findHandle = cx.focus_handle(); this.findInput = InputState.new({ placeholder: "Find in repo" });
+    this.mode = localStorage.getItem("find") === "text" ? "text" : "paths"; this.searchGen = 0;
+    this.findInput.on("change", (_e, cx) => { this.query = this.findQuery(); if (this.mode === "text") this.searchSoon(cx); cx.notify(); });
+    this.findInput.on("submit", (_e, cx) => {
+      if (this.mode === "text") return this.openFirstHit(cx);
+      const first = this.found()?.list[0]; if (first) this.show(first.path, cx, first.base);
+    });
     this.findInput.on("focus", (_e, cx) => { this.findFocused = this.findLanded = true; cx.notify(); });
     this.findInput.on("blur", (_e, cx) => { this.findFocused = false; cx.notify(); });
     this.refresh(cx);
@@ -188,9 +193,11 @@ export default class Files extends View {
     cx.notify();
   }
 
-  // base: the folder `path` is relative to, the repo root for find results, else the tree's root.
-  show(path, cx, base = this.root) {
+  // base: the folder `path` is relative to, the repo root for find results, else the tree's root. hit: a text find
+  // result ({ line, text, query }) to select; its file shows as source, whatever the Rendered/Raw choice.
+  show(path, cx, base = this.root, hit = null) {
     this.code?.release(); this.code = null; this.source = null; this.doc = null; this.truncated = false; this.file = path; this.fileBase = base; this.fileError = null;
+    this.hit = hit;
     const load = ++this.loads;
     if (!path || !cx) return;
     const context = this.context, on = this.on;
@@ -209,6 +216,7 @@ export default class Files extends View {
         if (lang === "rst") this.doc = overBytes(shown, RST_BYTES) ? { note: `Over ${RST_BYTES / 1024} KiB` } : INCLUDE.test(shown) ? { note: "Includes another file" } : { pending: true };
         const converted = this.doc?.pending ? rstToMarkdown(shown) : null;
         this.syncEditor();
+        if (hit && this.code) this.selectHit(cx);
         if (converted) {
           cx.notify();
           const doc = await converted;
@@ -221,7 +229,12 @@ export default class Files extends View {
 
   // A document's editor is made only when shown (Raw, or it can't render): a large one takes a while.
   editorShown() {
-    return Boolean(this.source) && (this.raw || !this.doc || Boolean(this.doc.note));
+    return Boolean(this.source) && (this.sourceShown() || !this.doc || Boolean(this.doc.note));
+  }
+
+  // Raw, or a text find hit's file, until Rendered is picked.
+  sourceShown() {
+    return this.raw || Boolean(this.hit);
   }
 
   syncEditor() {
@@ -235,6 +248,22 @@ export default class Files extends View {
       syntax: editorSyntax(t) });
     this.code?.release();
     this.code = code; this.editorFont = { family: mono.family, size: mono.size };
+  }
+
+  // The editor scrolls a selection into view only as far as needed, and only the frame's last one: selecting a line
+  // further down first leaves the hit with context below it. The selection shows while the editor has the keyboard.
+  selectHit(cx) {
+    const range = hitRange(this.source.text, this.hit, this.hit.query);
+    if (!range || range.changed) {
+      this.hit.note = this.truncated && (!range || range.last) ? `Line ${this.hit.line} is past the preview` : `Line ${this.hit.line} changed since the search`;
+      return;
+    }
+    const code = this.code, load = this.loads, still = () => this.code === code && this.loads === load;
+    cx.timer.after(30, cx => {
+      if (!still()) return;
+      code.set_selected_range({ start: range.below, end: range.below });
+      cx.timer.after(60, cx => { if (still()) { code.set_selected_range({ start: range.start, end: range.end }); code.focus(); cx.notify(); } });
+    });
   }
 
   fontStale() {
@@ -305,34 +334,133 @@ export default class Files extends View {
 
   // Escape gives the keyboard back to the pane it came from.
   closeFind(back = false) {
-    this.finding = false; this.query = ""; this.findInput?.set_value(""); this.memo = null;
+    this.finding = false; this.query = ""; this.findInput?.set_value(""); this.memo = null; this.text = null; this.searchGen++;
     const f = focused();
     if (back && (f?.pane || f?.terminal)) run("pane.focus", f.pane ? { pane: f.pane } : { terminal: f.terminal });
   }
 
+  // Text keeps the query's spaces: they're part of what it finds.
+  findQuery() {
+    const value = this.findInput.value();
+    return this.mode === "text" ? value : value.trim();
+  }
+
+  setMode(mode, cx) {
+    this.mode = mode; localStorage.setItem("find", mode); this.query = this.findQuery(); this.searchGen++; this.text = null;
+    if (mode === "text") this.searchSoon(cx);
+    this.findInput.focus(); cx.notify();
+  }
+
+  // Typing waits for a pause; one search runs at a time and the latest query follows it. A result counts only for
+  // the query, mode and place it was asked for.
+  searchSoon(cx, ms = 250) {
+    const gen = ++this.searchGen;
+    cx.timer.after(ms, cx => { if (gen === this.searchGen) this.search(cx); });
+  }
+
+  search(cx) {
+    if (this.searching) { this.again = true; return; }
+    const gen = this.searchGen, query = this.query, context = this.context, { cwd, on } = context ?? {};
+    this.again = false;
+    if (!query || !cwd || this.mode !== "text") { this.text = null; return cx.notify(); }
+    this.searching = true; cx.notify();
+    cx.spawn(async cx => {
+      let result;
+      try {
+        if (!context.grep) {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+          if (top.code !== 0 && !/not a git repository/i.test(top.stderr)) throw new Error(top.stderr.trim() || "git rev-parse failed");
+          context.grep = top.code === 0 ? { repo: true, root: top.stdout.trim() } : { repo: false, root: cwd };
+        }
+        const { repo, root } = context.grep;
+        const r = await exec("git", grepArgs(query, repo), { cwd: root, on, timeout: 5000 });
+        if (r.code > 1) throw new Error(r.stderr.trim().split("\n")[0] || `git grep exited ${r.code}`);
+        const found = parseGrep(r.stdout);
+        for (const hit of found.groups.flatMap(g => g.hits)) hit.snippet = snippet(hit.text, query);
+        result = { root, repo, ...found };
+      } catch (e) { result = { error: /took longer than/.test(String(e)) ? "Search took over 5 s: refine it" : String(e?.message ?? e) }; }
+      this.searching = false;
+      if (gen === this.searchGen && this.current(context)) {
+        this.text = { query, ...result };
+        if (this.openOn === gen) this.openFirstHit(cx);
+      }
+      if (this.again) this.search(cx);
+      cx.notify();
+    });
+  }
+
+  // Enter before the pause ends searches at once and opens the first hit when it comes, unless typing goes on.
+  openFirstHit(cx) {
+    const hit = this.text?.query === this.query ? this.text.groups?.[0]?.hits[0] : null;
+    if (hit) return this.openHit(hit, cx);
+    if (this.query && this.text?.query !== this.query) { this.openOn = ++this.searchGen; this.search(cx); }
+  }
+
+  openHit(hit, cx) {
+    this.show(hit.path, cx, this.text.root, { line: hit.line, text: hit.text, query: this.text.query });
+  }
+
   findRow(t, found) {
-    const index = this.index?.key === this.context?.key ? this.index : null;
-    const note = index?.error ?? (!index ? "Indexing…" : !this.query ? (index.tree ? "Loaded folders only" : "Tracked and untracked, not ignored")
+    const index = this.index?.key === this.context?.key ? this.index : null, text = this.text;
+    const note = this.mode === "text" ? this.textNote() : index?.error ?? (!index ? "Indexing…" : !this.query ? (index.tree ? "Loaded folders only" : "Tracked and untracked, not ignored")
       : `${found.list.length} found${index.tree ? " in loaded folders" : ""}`);
-    return v_flex().id("find").flex_none().px(10).py(5).gap(3).border_b(1).border_color(t.border).text_size(z(11)).text_color(index?.error ? t.ansi1 : t.dim)
+    const error = this.mode === "text" ? text?.error : index?.error;
+    const chip = (mode, label) => this.chip(`find-${mode}`, label, this.mode === mode, cx => { if (this.mode !== mode) this.setMode(mode, cx); }, t);
+    return v_flex().id("find").flex_none().px(10).py(5).gap(3).border_b(1).border_color(t.border).text_size(z(11)).text_color(error ? t.ansi1 : t.dim)
       .track_focus(this.findHandle).on_key_down((e, cx) => { if (e.key === "escape") { this.closeFind(true); cx.stop_propagation(); cx.notify(); } })
       .child(h_flex().gap(6).items_center()
         .child(div().id("find-box").flex_1().min_w(0).h(z(24)).px(8).flex().items_center().rounded(6).border_1().border_color(this.findFocused ? t.accent : t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.findInput).h_full().text_size(z(11)).text_color(t.foreground)))
+        .child(h_flex().flex_none().gap(2).text_color(t.muted).child(chip("paths", "Paths")).child(chip("text", "Text")))
         .child(this.button("find-close", "mods/my-files/x.svg", "Close find (Esc)", cx => { this.closeFind(); cx.notify(); }, t)))
       .child(div().min_w(0).truncate().child(note));
   }
 
   results(t, found, z) {
     const list = found.list;
-    return v_flex().id("files-found").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(list.slice(0, FOUND).map(({ path, base }) => {
-      const parts = path.split("/"), name = parts.pop();
-      return h_flex().id(`found-${base}/${path}`).h(z(28)).flex_none().px(8).gap(7).items_center().rounded(7).cursor_pointer()
-        .when(this.file === path && this.fileBase === base, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.show(path, cx, base))
-        .child(svg("mods/my-files/file.svg").size(14).flex_none().text_color(t.muted))
-        .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)));
-    })).when(list.length > FOUND, el => el.child(div().p(8).text_size(z(11)).text_color(t.dim).child(`Showing the first ${FOUND} of ${list.length}: refine the search`)))
+    return v_flex().id("files-found").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(list.slice(0, FOUND).map(({ path, base }) =>
+      this.pathLabel(h_flex().id(`found-${base}/${path}`).h(z(28)).flex_none().px(8).gap(7).items_center().rounded(7).cursor_pointer()
+        .when(this.file === path && this.fileBase === base, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).on_click((_e, cx) => this.show(path, cx, base)), path, t))).when(list.length > FOUND, el => el.child(div().p(8).text_size(z(11)).text_color(t.dim).child(`Showing the first ${FOUND} of ${list.length}: refine the search`)))
       .when(!list.length, el => el.child(div().p(8).text_size(z(12)).text_color(t.dim).child("No matching files")));
+  }
+
+  // A file's icon, then its folder dimmed and its name.
+  pathLabel(row, path, t) {
+    const parts = path.split("/"), name = parts.pop();
+    return row.child(svg("mods/my-files/file.svg").size(14).flex_none().text_color(t.muted))
+      .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)));
+  }
+
+  textNote() {
+    const text = this.text?.query === this.query ? this.text : null;
+    if (text?.error) return text.error;
+    if (!this.query) return "Text in tracked and untracked files, not ignored · uppercase matches case";
+    if (!text) return "Searching…";
+    const n = text.count, files = text.groups.length;
+    return `${n} line${n === 1 ? "" : "s"} in ${files} file${files === 1 ? "" : "s"}${text.repo ? "" : " in this folder"}${text.more ? " · results limited: refine" : ""}`;
+  }
+
+  // The last results stay while the next query runs; the note above says how this one is going.
+  textResults(t, z) {
+    const text = this.text, rows = [];
+    for (const { path, hits } of text?.groups ?? []) {
+      rows.push(this.pathLabel(h_flex().id(`text-file-${path}`).h(z(26)).flex_none().px(8).gap(7).items_center().mt(rows.length ? 4 : 0), path, t)
+        .child(div().flex_none().text_size(z(11)).text_color(t.dim).child(String(hits.length))));
+      for (const hit of hits) {
+        const [before, found, after] = hit.snippet;
+        const picked = this.hit && this.file === path && this.fileBase === text.root && this.hit.line === hit.line;
+        rows.push(h_flex().id(`text-hit-${path}:${hit.line}`).h(z(24)).flex_none().pl(29).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
+          .when(picked, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.openHit(hit, cx))
+          .child(div().flex_none().min_w(z(28)).text_right().text_size(z(11)).text_color(t.dim).child(String(hit.line)))
+          .child(h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_color(t.muted)
+            .child(div().flex_none().child(before))
+            .when(Boolean(found), el => el.child(div().flex_none().rounded(3).bg(t.selection).text_color(t.foreground).child(found)))
+            .child(div().min_w(0).truncate().child(after))));
+      }
+    }
+    return v_flex().id("files-text").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(rows)
+      .when(Boolean(text?.groups) && !rows.length, el => el.child(div().p(8).text_size(z(12)).text_color(t.dim).child("No matching text")));
   }
 
   moveTree(cx) {
@@ -387,15 +515,17 @@ export default class Files extends View {
 
   body(t, found) {
     const lz = scaler(partPx("files", "list")), part = (box, content, opts) => sizedPart(box, content, { ui: this.parts, panel: "files", t, hide: this.drag, ...opts });
-    const list = part(v_flex().flex_1().min_w(0).min_h(0), found ? this.results(t, found, lz) : this.tree(t, lz), { part: "list", label: found ? "Results" : "File list" });
+    const texts = this.finding && this.mode === "text" && Boolean(this.query);
+    const list = part(v_flex().flex_1().min_w(0).min_h(0), texts ? this.textResults(t, lz) : found ? this.results(t, found, lz) : this.tree(t, lz),
+      { part: "list", label: texts || found ? "Results" : "File list" });
     if (!this.file) return list;
     const { direction, axis } = SIDES[this.side], share = `${this.share[axis] * 100}%`;
     const tree = axis === "across" ? v_flex().flex_none().min_h(0).h_full().w(share) : v_flex().flex_none().min_h(0).w_full().h(share);
     const handle = axis === "across" ? div().w(5).h_full().cursor_col_resize().child(div().w(1).h_full().bg(t.border)).flex().justify_center()
       : div().h(5).w_full().cursor_row_resize().child(div().h(1).w_full().bg(t.border)).flex().flex_col().justify_center();
     const mono = previewMetrics();
-    const doc = this.raw ? null : this.doc, rendered = doc?.md !== undefined;
-    const notes = [this.truncated && `Showing the first ${SHOWN / 1000}k characters`, doc?.note && `${doc.note}: showing the source`];
+    const doc = this.sourceShown() ? null : this.doc, rendered = doc?.md !== undefined;
+    const notes = [this.truncated && `Showing the first ${SHOWN / 1000}k characters`, doc?.note && `${doc.note}: showing the source`, this.hit?.note];
     const content = rendered ? div().id(`files-doc-${this.loads}`).flex_1().min_w(0).min_h(0).overflow_y_scrollbar().px(16).py(12)
       .child(TextView.markdown(`files-md-${this.loads}`, doc.md).selectable().w_full().on_link_click((url, cx) => { if (/^(https?|mailto):/i.test(url)) cx.open_url(url); }))
       : this.code && !doc?.pending ? Editor.new(this.code).flex_1().min_w(0).min_h(0) : null;
@@ -414,10 +544,15 @@ export default class Files extends View {
         .on_mouse_move((e, cx) => this.dragTo(e, cx)).on_mouse_up("left", (_e, cx) => this.endDrag(cx)).on_hover((inside, cx) => { if (!inside) this.endDrag(cx); })));
   }
 
+  chip(id, label, on, onClick, t) {
+    return div().id(id).h(z(22)).px(8).flex().flex_none().items_center().rounded(6).cursor_pointer()
+      .when(on, e => e.bg(t.selected).text_color(t.foreground)).hover(s => s.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => onClick(cx)).child(label);
+  }
+
   modes(t) {
-    const chip = (raw, label) => div().id(`files-${label.toLowerCase()}`).h(z(22)).px(8).flex().flex_none().items_center().rounded(6).cursor_pointer()
-      .when(this.raw === raw, e => e.bg(t.selected).text_color(t.foreground)).hover(s => s.bg(t.hover))
-      .on_click((_e, cx) => { this.raw = raw; localStorage.setItem("raw", raw ? "1" : "0"); this.syncEditor(); cx.notify(); }).child(label);
+    const chip = (raw, label) => this.chip(`files-${label.toLowerCase()}`, label, this.sourceShown() === raw,
+      cx => { this.raw = raw; this.hit = null; localStorage.setItem("raw", raw ? "1" : "0"); this.syncEditor(); cx.notify(); }, t);
     return h_flex().flex_none().gap(2).text_size(z(11)).text_color(t.muted).child(chip(false, "Rendered")).child(chip(true, "Raw"));
   }
 
@@ -435,7 +570,7 @@ export default class Files extends View {
       this.findId = request.id; this.openFind(cx);
       setShared("panel.find", null);
     }
-    const t = theme(), found = this.finding ? this.found() : null;
+    const t = theme(), found = this.finding && this.mode === "paths" ? this.found() : null;
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(z(13))
       .child(h_flex().h(z(42)).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Files"))
