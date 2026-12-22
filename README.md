@@ -23,7 +23,7 @@ My customizations for the [Herdr](https://herdr.dev) desktop app, tracked in pla
 - [Sizes and placement](#sizes-and-placement): text size per panel and per part of a panel; lists on any side of their
   detail; the side panel and list splitters snap to twelfths.
 - [Agents list](#agents-list): each agent's terminal address, a second Claude account's icon in blue, and a Claude
-  Code session's background work.
+  Code session's background work and open PRs.
 - [Keys](#keys): `ctrl-v` pastes text and copied files in terminals.
 
 ## Side panel
@@ -186,6 +186,10 @@ Enter opens the first match, Escape closes the row and returns to the terminal.
   spinner with their count beside its status, and a clock for scheduled prompts; an idle one with background tasks
   sorts with Working. Done keeps meaning a response to read. The counts come from `hooks/claude-background.mjs`, a
   Claude Code hook that labels the session's hc terminal at each Stop; see [Setup](#setup).
+- Open PRs: the PRs a Claude Code session created or viewed with `gh`, wherever its terminal's folder is: `#694`, or
+  `#666 +2` for the newest of several. The tooltip lists them all; a click opens the PR in the browser, or a menu to
+  pick one. The collapsed list has them in a row's tooltip. "Open" is as of the last check, at most about 5 minutes ago
+  while GitHub answers. They come from my status line's cache; see [Setup](#setup).
 
 ## Keys
 
@@ -229,6 +233,9 @@ EOF
 done
 ```
 
+The agents list's PRs need my status line's PR helper as `~/.claude/statusline-prs.py` (not in this repo) with its
+caches in `<config dir>/statusline-prs/`, on each machine whose agents should show them; without it no PR shows.
+
 ## Tests
 
 ```sh
@@ -249,6 +256,9 @@ for m in mods/my-*/; do herdr-app check "$m"; done
 - `syntax.js` is a line lexer (not a parser); it stops colouring after 250 ms, since Herdr interrupts a script task
   after 500 ms. `diffView` in `diff.js` reveals unchanged lines; `selection.js` holds line selection.
 - The hook writes the terminal labels `claude.background_tasks` and `claude.session_crons`, which my-agents reads.
+- my-agents finds an agent's PRs through its claude's pid: `<config dir>/sessions/<pid>.json`, an undocumented Claude
+  Code file, names the session, and `<config dir>/statusline-prs/<session>.json` holds its PRs. It reads both every
+  30 s, and runs the helper's own refresh for a cache older than 5 minutes (an idle session's status line doesn't).
 - Herdr's Settings screen can't take extra rows (`frame/` is rewritten on every start), so A−/A+ live in the tab bar.
 
 ## License

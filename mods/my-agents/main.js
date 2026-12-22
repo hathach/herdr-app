@@ -1,12 +1,17 @@
 // Modified from Herdr's shipped `agents` mod (Apache-2.0): a second Claude account's icon is drawn in the theme's blue,
-// and a Claude Code session whose turn ended shows the background work it still runs (background.js).
+// a Claude Code session whose turn ended shows the background work it still runs (background.js), and its open pull
+// requests show beside its name (prs.js).
 // Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 // A viewed done agent stays in Done until left.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, settings } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, settings, exec, home, readTextFile } from "herdr";
 import { RANK, isAlt, background, rankFor } from "./background.js";
+import { claudeOf, machineOf, sessionPath, cachePath, sessionOf, openPrs, refreshArgs } from "./prs.js";
+
+// An active session's status line refreshes its PR cache every 2 minutes; an older cache is refreshed from here.
+const PRS_STALE = 300000;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -18,7 +23,8 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? Infinity;
+const narrow = () => sidebarWidth() < 160;
 
 // To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
@@ -79,12 +85,90 @@ function icon(p, size, color, glyph = false) {
 
 export default class Agents extends View {
   init(_props, cx) {
-    if (props()?.sortMenu) return;
+    if (props()?.sortMenu || props()?.prMenu) return;
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     this.pins = JSON.parse(localStorage.getItem("pins") ?? "[]");
-    cx.timer.every(30000, (cx) => cx.notify());
+    // address -> { claude, session, list }: the open PRs of the session that claude process runs.
+    this.prs = new Map();
+    this.claudes = new Map();
+    this.collecting = new Set();
+    this.refreshed = new Map();
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible !== false) this.collectPrs(cx);
+      cx.notify();
+    });
+  }
+
+  // Reads each agent's PRs on its own machine; a slow machine holds up only itself.
+  collectPrs(cx) {
+    const machines = new Map();
+    for (const [address, claude] of this.claudes) {
+      const on = machineOf(address);
+      if (!machines.has(on)) machines.set(on, []);
+      machines.get(on).push([address, claude]);
+    }
+    for (const address of this.prs.keys()) if (!this.claudes.has(address)) this.prs.delete(address);
+    for (const [on, agents] of machines) {
+      if (this.collecting.has(on)) continue;
+      this.collecting.add(on);
+      cx.spawn(async (cx) => {
+        try {
+          const stale = (await Promise.all(agents.map((a) => this.readPrs(...a, on, cx)))).filter(Boolean);
+          // One at a time: a refresh leaves when another one runs.
+          for (const { address, claude, session } of stale) {
+            this.refreshed.set(session, Date.now());
+            await exec("sh", refreshArgs(claude, session), { on, timeout: 60000 });
+            await this.readPrs(address, claude, on, cx);
+          }
+        } catch {
+          // The machine is away: keep what it showed.
+        } finally {
+          this.collecting.delete(on);
+        }
+      });
+    }
+  }
+
+  // Updates one agent's PRs; returns what to refresh when its cache is old. A new session drops the old one's PRs even
+  // if its own can't be read.
+  async readPrs(address, claude, on, cx) {
+    const read = (path) => readTextFile(on ? path : `${home()}/${path}`, { on });
+    const show = (entry) => {
+      const before = JSON.stringify(this.prs.get(address)?.list ?? []);
+      this.prs.set(address, entry);
+      if (JSON.stringify(entry.list) !== before) cx.notify();
+    };
+    const session = sessionOf(await read(sessionPath(claude)));
+    const last = this.prs.get(address);
+    if (last?.session !== session || last?.claude.pid !== claude.pid) show({ claude, session, list: [] });
+    if (!session) return null;
+    const text = await read(cachePath(claude, session)), { list, asked } = openPrs(text);
+    show({ claude, session, list });
+    const old = text !== null && Math.min(Date.now() - asked, Date.now() - (this.refreshed.get(session) ?? 0)) > PRS_STALE;
+    return old ? { address, claude, session } : null;
+  }
+
+  // Only while the claude they were read for is still the terminal's foreground program.
+  prsOf(address) {
+    const entry = this.prs.get(address), claude = this.claudes.get(address);
+    return entry && claude?.pid === entry.claude.pid ? entry.list : [];
+  }
+
+  // The newest open PR and, with room, how many more; a click opens it, or a menu when there are several. It shrinks
+  // before the status is pushed out of the row.
+  prBadge(t, address, list, tight) {
+    return h_flex().id(`pr-${address}`).min_w(0).overflow_hidden().gap(3).text_size(11).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground))
+      .tooltip(list.map((pr) => pr.id).join(" · "))
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        if (list.length === 1) cx.open_url(list[0].url);
+        else openOverlay({ mod: "my-agents", kind: "popup", width: 300, height: 40 + 31 * list.length, props: { prMenu: list } });
+      })
+      .child(div().min_w(0).truncate().child(`#${list[0].number}`))
+      .when(list.length > 1 && !tight, (el) => el.child(div().text_color(t.dim).child(`+${list.length - 1}`)));
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -148,16 +232,16 @@ export default class Agents extends View {
       .when(Boolean(crons), (el) => el.child(svg("mods/workspace-chrome/clock.svg").size(11).flex_none()));
   }
 
-  sortMenu(t) {
-    const on = sortOf().id;
+  // A popup's titled list of `{ id, label, icon?, on?, pick }`.
+  menu(t, title, items) {
     return v_flex()
       .w_full()
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
-      .children(SORTS.map((s) => h_flex()
-        .id(`sort-${s.id}`)
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child(title))
+      .children(items.map((item) => h_flex()
+        .id(`item-${item.id}`)
         .h(31)
         .px(8)
         .gap(9)
@@ -165,13 +249,13 @@ export default class Agents extends View {
         .items_center()
         .text_color(t.foreground)
         .hover((el) => el.bg(t.hover))
-        .on_click(() => {
-          setShared("agents.sort", s.id);
+        .on_click((_e, cx) => {
+          item.pick(cx);
           closeOverlay(props().overlay);
         })
-        .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().child(s.label))
-        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
+        .when(Boolean(item.icon), (el) => el.child(svg(`mods/workspace-chrome/${item.icon}.svg`).size(14).flex_none().text_color(t.muted)))
+        .child(div().flex_1().min_w(0).truncate().child(item.label))
+        .when(Boolean(item.on), (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
   }
 
   peek(addr) {
@@ -231,15 +315,20 @@ export default class Agents extends View {
 
   render(cx) {
     const t = theme();
-    if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.sortMenu) return this.menu(t, "Sort agents", SORTS.map((s) => ({ ...s, on: s.id === sortOf().id, pick: () => setShared("agents.sort", s.id) })));
+    if (props()?.prMenu) return this.menu(t, "Open pull request", props().prMenu.map((pr) => ({ id: pr.id, label: pr.id, pick: (cx) => cx.open_url(pr.url) })));
     this.mono = settings().font_family ?? "JetBrains Mono";
-    const collapsed = narrow();
+    const collapsed = narrow(), tight = sidebarWidth() < 240;
     const sort = sortOf();
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     const byAddress = new Map(all.map((k) => [k.address, k]));
     this.bg = new Map(list.map((a) => [a.address, background(a.status, byAddress.get(a.address))]));
+    this.claudes = new Map(list.map((a) => [a.address, claudeOf(byAddress.get(a.address))]).filter(([, claude]) => claude));
+    // A new claude shows its PRs without waiting for the timer.
+    const running = JSON.stringify([...this.claudes]);
+    if (running !== this.running) { this.running = running; this.collectPrs(cx); }
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
@@ -304,7 +393,7 @@ export default class Agents extends View {
 
     const row = (a, i, subs = []) => {
       const pic = isAlt(byAddress.get(a.address)) ? icon(a.program, 16, t.ansi4, true) : icon(a.program, 16, t.foreground);
-      const more = detail.get(a.address);
+      const more = detail.get(a.address), prs = this.prsOf(a.address), squeezed = tight && prs.length > 0;
       if (collapsed) {
         return h_flex()
           .id(`ag-${a.address}`)
@@ -314,7 +403,7 @@ export default class Agents extends View {
           .items_center()
           .gap(4)
           .hover((s) => s.bg(t.hover))
-          .tooltip(a.address)
+          .tooltip([a.address, ...prs.map((pr) => pr.id)].join(" · "))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
@@ -371,11 +460,12 @@ export default class Agents extends View {
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
           .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
           .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
+        .when(prs.length > 0, el => el.child(this.prBadge(t, a.address, prs, tight)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))
-        .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .when(this.hovered !== a.address && Boolean(when) && !squeezed, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
         .when(Boolean(badge), el => el.child(badge))
-        .child(this.status(t, a, byPriority && !isPinned));
+        .child(this.status(t, a, squeezed || (byPriority && !isPinned)));
     };
 
     // Groups in list order: spaces (grouped) or priority sections. Agents of a

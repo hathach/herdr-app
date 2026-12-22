@@ -5,7 +5,7 @@ export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 
 // The second Claude account runs as `exec -a claude-ada claude`; Herdr shows both as claude-code (herdrdev/herdr-app#330).
 export const isAlt = (term) => term?.foreground?.argv?.[0] === "claude-ada";
-const isClaude = (term) => term?.foreground?.name === "claude" || term?.foreground?.argv?.[0] === "claude" || isAlt(term);
+export const isClaude = (term) => term?.foreground?.name === "claude" || term?.foreground?.argv?.[0] === "claude" || isAlt(term);
 
 // The counts hooks/claude-background.mjs leaves on a session's terminal: { tasks, crons }. Trusted only while claude
 // is the terminal's foreground program (a killed one leaves its last labels behind) and its turn has ended (during a
