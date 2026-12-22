@@ -145,13 +145,21 @@ test("old caches refresh one at a time per config dir, at most every 5 minutes, 
   await settle();
   assert.deepEqual(ran, ["s1", "s3"]);
   files[".claude/statusline-prs/s1.json"] = opened(9);
-  await prs.collect(() => {});
+  prs.collect(() => {});
+  await settle();
   assert.deepEqual([numbers(prs, "t1"), ran.length], [[9], 2]);
+  // s2 still waits behind s1 more than 5 minutes later: it isn't queued again.
+  time += 300001;
+  prs.collect(() => {});
+  await settle();
   done[0].reject(new Error("timeout")); done[1].resolve();
   await settle();
   assert.deepEqual(ran, ["s1", "s3", "s2"]);
   done[2].resolve();
   await first;
+  prs.collect(() => {});
+  await settle();
+  assert.equal(ran.length, 3);
   time += 300001;
   prs.collect(() => {});
   await settle();

@@ -49,7 +49,7 @@ export class PrCollector {
     this.claudes = new Map(); // address -> claudeOf()
     this.found = new Map(); // address -> { pid, session, list }
     this.reading = new Set();
-    this.refreshed = new Map(); // session -> when its refresh was last asked for
+    this.refreshed = new Map(); // session -> when its last refresh ended; Infinity while one waits or runs
     this.queues = new Map(); // config dir on a machine -> its last refresh
   }
 
@@ -97,8 +97,9 @@ export class PrCollector {
   // One at a time in a config dir: a refresh leaves when another one runs there.
   enqueue(claude, session, on) {
     const dir = `${on ?? ""}|${claude.dir}`;
-    this.refreshed.set(session, this.now());
-    const run = (this.queues.get(dir) ?? Promise.resolve()).then(() => this.refresh(claude, session, on)).catch(() => {});
+    this.refreshed.set(session, Infinity);
+    const run = (this.queues.get(dir) ?? Promise.resolve()).then(() => this.refresh(claude, session, on)).catch(() => {})
+      .then(() => { this.refreshed.set(session, this.now()); });
     this.queues.set(dir, run);
     return run;
   }
