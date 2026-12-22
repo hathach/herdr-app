@@ -8,10 +8,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, settings, exec, home, readTextFile } from "herdr";
 import { RANK, isAlt, background, rankFor } from "./background.js";
-import { claudeOf, machineOf, sessionPath, cachePath, sessionOf, openPrs, refreshArgs } from "./prs.js";
-
-// An active session's status line refreshes its PR cache every 2 minutes; an older cache is refreshed from here.
-const PRS_STALE = 300000;
+import { claudeOf, machineOf, refreshArgs, PrCollector } from "./prs.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -90,70 +87,18 @@ export default class Agents extends View {
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     this.pins = JSON.parse(localStorage.getItem("pins") ?? "[]");
-    // address -> { claude, session, list }: the open PRs of the session that claude process runs.
-    this.prs = new Map();
-    this.claudes = new Map();
-    this.collecting = new Set();
-    this.refreshed = new Map();
+    this.prs = new PrCollector({
+      read: (path, on) => readTextFile(on ? path : `${home()}/${path}`, { on }),
+      refresh: (claude, session, on) => exec("sh", refreshArgs(claude, session), { on, timeout: 60000 }),
+    });
     cx.timer.every(30000, (cx) => {
       if (window()?.visible !== false) this.collectPrs(cx);
       cx.notify();
     });
   }
 
-  // Reads each agent's PRs on its own machine; a slow machine holds up only itself.
   collectPrs(cx) {
-    const machines = new Map();
-    for (const [address, claude] of this.claudes) {
-      const on = machineOf(address);
-      if (!machines.has(on)) machines.set(on, []);
-      machines.get(on).push([address, claude]);
-    }
-    for (const address of this.prs.keys()) if (!this.claudes.has(address)) this.prs.delete(address);
-    for (const [on, agents] of machines) {
-      if (this.collecting.has(on)) continue;
-      this.collecting.add(on);
-      cx.spawn(async (cx) => {
-        try {
-          const stale = (await Promise.all(agents.map((a) => this.readPrs(...a, on, cx)))).filter(Boolean);
-          // One at a time: a refresh leaves when another one runs.
-          for (const { address, claude, session } of stale) {
-            this.refreshed.set(session, Date.now());
-            await exec("sh", refreshArgs(claude, session), { on, timeout: 60000 });
-            await this.readPrs(address, claude, on, cx);
-          }
-        } catch {
-          // The machine is away: keep what it showed.
-        } finally {
-          this.collecting.delete(on);
-        }
-      });
-    }
-  }
-
-  // Updates one agent's PRs; returns what to refresh when its cache is old. A new session drops the old one's PRs even
-  // if its own can't be read.
-  async readPrs(address, claude, on, cx) {
-    const read = (path) => readTextFile(on ? path : `${home()}/${path}`, { on });
-    const show = (entry) => {
-      const before = JSON.stringify(this.prs.get(address)?.list ?? []);
-      this.prs.set(address, entry);
-      if (JSON.stringify(entry.list) !== before) cx.notify();
-    };
-    const session = sessionOf(await read(sessionPath(claude)));
-    const last = this.prs.get(address);
-    if (last?.session !== session || last?.claude.pid !== claude.pid) show({ claude, session, list: [] });
-    if (!session) return null;
-    const text = await read(cachePath(claude, session)), { list, asked } = openPrs(text);
-    show({ claude, session, list });
-    const old = text !== null && Math.min(Date.now() - asked, Date.now() - (this.refreshed.get(session) ?? 0)) > PRS_STALE;
-    return old ? { address, claude, session } : null;
-  }
-
-  // Only while the claude they were read for is still the terminal's foreground program.
-  prsOf(address) {
-    const entry = this.prs.get(address), claude = this.claudes.get(address);
-    return entry && claude?.pid === entry.claude.pid ? entry.list : [];
+    cx.spawn((cx) => this.prs.collect(() => cx.notify()));
   }
 
   // The newest open PR and, with room, how many more; a click opens it, or a menu when there are several. It shrinks
@@ -196,10 +141,9 @@ export default class Agents extends View {
   // Drops pins of agents that ended. Only for machines the list has heard from:
   // right after a start, or while a machine connects, its agents aren't listed yet.
   prunePins(all) {
-    const machine = (addr) => (addr.includes("/") ? addr.split("/")[0] : "");
-    const heard = new Set(all.map((k) => machine(k.address)));
+    const heard = new Set(all.map((k) => machineOf(k.address)));
     const live = new Set(all.filter((k) => k.state === "live").map((k) => k.address));
-    const kept = this.pins.filter((p) => !heard.has(machine(p)) || live.has(p));
+    const kept = this.pins.filter((p) => !heard.has(machineOf(p)) || live.has(p));
     if (kept.length !== this.pins.length) this.setPins(kept);
   }
 
@@ -325,10 +269,8 @@ export default class Agents extends View {
     const all = terminals();
     const byAddress = new Map(all.map((k) => [k.address, k]));
     this.bg = new Map(list.map((a) => [a.address, background(a.status, byAddress.get(a.address))]));
-    this.claudes = new Map(list.map((a) => [a.address, claudeOf(byAddress.get(a.address))]).filter(([, claude]) => claude));
     // A new claude shows its PRs without waiting for the timer.
-    const running = JSON.stringify([...this.claudes]);
-    if (running !== this.running) { this.running = running; this.collectPrs(cx); }
+    if (this.prs.track(new Map(list.map((a) => [a.address, claudeOf(byAddress.get(a.address))]).filter(([, claude]) => claude)))) this.collectPrs(cx);
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
@@ -393,7 +335,7 @@ export default class Agents extends View {
 
     const row = (a, i, subs = []) => {
       const pic = isAlt(byAddress.get(a.address)) ? icon(a.program, 16, t.ansi4, true) : icon(a.program, 16, t.foreground);
-      const more = detail.get(a.address), prs = this.prsOf(a.address), squeezed = tight && prs.length > 0;
+      const more = detail.get(a.address), prs = this.prs.list(a.address), squeezed = tight && prs.length > 0;
       if (collapsed) {
         return h_flex()
           .id(`ag-${a.address}`)
