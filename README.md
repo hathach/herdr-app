@@ -217,20 +217,34 @@ herdr-app do layout.switch '{"name":"my-main"}'
 ```
 
 The agents list's blue icon expects a `claude-ada` wrapper (`exec -a claude-ada claude`, not in this repo). Register
-the background-work hook in each Claude config dir:
+both Claude Code hooks in each Claude config dir: `claude-background.mjs` counts background work for the agents list,
+and `claude-resume.mjs` brings each session back in its tab after a reboot or a core crash:
 
 ```sh
 for d in ~/.claude ~/.claude-ada; do python3 - "$d/settings.json" <<'EOF'
 import json, sys
 path = sys.argv[1]; settings = json.load(open(path))
-hook = {"type": "command", "command": "$HOME/.config/herdr-app/hooks/claude-background.mjs", "timeout": 5}
-for event, matcher in (("Stop", None), ("SessionStart", "startup|resume"), ("SessionEnd", None)):
+for name, event, matcher in (
+        ("background", "Stop", None), ("background", "SessionStart", "startup|resume"),
+        ("background", "SessionEnd", None), ("resume", "SessionStart", None), ("resume", "SessionEnd", None)):
+    hook = {"type": "command", "command": f"$HOME/.config/herdr-app/hooks/claude-{name}.mjs", "timeout": 5}
     groups = settings.setdefault("hooks", {}).setdefault(event, [])
     if not any(h.get("command") == hook["command"] for g in groups for h in g.get("hooks", [])):
         groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [hook]})
 json.dump(settings, open(path, "w"), indent=2)
 EOF
 done
+```
+
+`claude-resume.mjs` reports `claude --resume <session>` to the core with OSC 7577, which Claude Code does not do itself
+(anthropics/claude-code#112408). A session quit with `/exit` or ctrl-D stays closed, one without a message has nothing
+to resume, and launch flags are not kept. The core skips a resume when the terminal was lost within 10 s of the last
+one.
+
+The sessions return once the app starts, so start it at login:
+
+```sh
+ln -s ~/.local/share/applications/herdr-app.desktop ~/.config/autostart/
 ```
 
 The agents list's PRs need my status line's PR helper as `~/.claude/statusline-prs.py` (not in this repo) with its
@@ -255,7 +269,8 @@ for m in mods/my-*/; do herdr-app check "$m"; done
   +14); list sides and shares are `list:<panel|pane|git|pr|issues|prs>[:side|:across]` in each copy's storage.
 - `syntax.js` is a line lexer (not a parser); it stops colouring after 250 ms, since Herdr interrupts a script task
   after 500 ms. `diffView` in `diff.js` reveals unchanged lines; `selection.js` holds line selection.
-- The hook writes the terminal labels `claude.background_tasks` and `claude.session_crons`, which my-agents reads.
+- `claude-background.mjs` writes the terminal labels `claude.background_tasks` and `claude.session_crons`, which
+  my-agents reads.
 - my-agents finds an agent's PRs through its claude's pid: `<config dir>/sessions/<pid>.json`, an undocumented Claude
   Code file, names the session, and `<config dir>/statusline-prs/<session>.json` holds its PRs. It reads both every
   30 s, and runs the helper's own refresh for a cache older than 5 minutes (an idle session's status line doesn't).
